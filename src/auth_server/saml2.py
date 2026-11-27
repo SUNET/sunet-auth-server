@@ -22,6 +22,7 @@ from types import ModuleType
 from typing import Annotated, Any, NewType, Self
 
 from pydantic import AnyUrl, BaseModel, BeforeValidator, ConfigDict, Field
+from pygamlastan import SamlCryptoError
 from pygamlastan import xml as pg_xml
 from pygamlastan.compat import saml2 as saml2_compat
 from pygamlastan.compat.saml2 import BINDING_HTTP_POST, BINDING_HTTP_REDIRECT, SAMLError
@@ -32,6 +33,7 @@ from pygamlastan.compat.saml2.response import AuthnResponse, SignatureError, Sta
 from pygamlastan.compat.saml2.saml import Subject
 from pygamlastan.compat.saml2.sigver import MissingKey
 from pygamlastan.compat.saml2.typing import SAMLHttpArgs
+from pygamlastan.crypto import KeysManager, SamlSigner
 from pymongo import MongoClient, WriteConcern
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
@@ -573,6 +575,34 @@ def _settings_bool(value: Any) -> bool:
     return bool(value)
 
 
+def _validate_key_material(sp_config: SPConfig, source: Path | str | None) -> None:
+    """
+    Load the decryption keys (and the signing key when AuthnRequests are signed) the way the SAML client does.
+
+    The client loads them when it is created, after the Mongo backed caches, and the signing key on first use. A
+    missing or invalid key file would then be hidden by a Mongo outage at startup (or only show on the first login),
+    so check them when the settings are loaded, before anything that needs Mongo exists.
+    """
+    decryption_key_files = [pair["key_file"] for pair in sp_config.encryption_keypairs]
+    if not decryption_key_files and sp_config.key_file:
+        decryption_key_files.append(sp_config.key_file)
+    keys = KeysManager()
+    for key_file in decryption_key_files:
+        try:
+            with open(key_file, "rb") as fh:
+                keys.add_key_pem(fh.read(), usage="decrypt")
+        except (OSError, ValueError, SamlCryptoError) as e:
+            raise ConfigurationError(f"{source}: encryption key {key_file!r} could not be loaded: {e}") from e
+    if sp_config.authn_requests_signed:
+        if not sp_config.key_file:
+            raise ConfigurationError(f"{source}: authn_requests_signed is set but there is no key_file")
+        try:
+            with open(sp_config.key_file, "rb") as fh:
+                SamlSigner.from_pem(fh.read())
+        except (OSError, ValueError, SamlCryptoError) as e:
+            raise ConfigurationError(f"{source}: signing key {sp_config.key_file!r} could not be loaded: {e}") from e
+
+
 def validate_sp_config(sp_config: SPConfig, source: Path | str | None) -> None:
     """
     Check what the SP can not work without. The compat loader and client accept a missing entity id or ACS endpoint
@@ -585,6 +615,7 @@ def validate_sp_config(sp_config: SPConfig, source: Path | str | None) -> None:
         raise ConfigurationError(
             f"{source}: no assertion_consumer_service endpoint in service.sp.endpoints in the SAML settings"
         )
+    _validate_key_material(sp_config, source)
     # pysaml2 can require either signature with want_assertions_or_response_signed. The compat client only knows the
     # two separate requirements and ignores this option, so with both of those off unsigned responses would be
     # accepted although the settings ask for a signature. Refuse that instead of silently downgrading.

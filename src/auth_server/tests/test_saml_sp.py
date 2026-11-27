@@ -1878,6 +1878,50 @@ class TestSAMLSP(TestCase):
             with self.assertRaises(ConfigurationError):
                 self._post_saml_response(unsigned)
 
+    def test_missing_decryption_key_fails_at_load(self: Self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self._bad_sp_settings(
+                tmp, "SAML_CONFIG['encryption_keypairs'] = [{'key_file': '/nonexistent/enc.key', 'cert_file': 'x'}]\n"
+            )
+            with self.assertRaises(ConfigurationError) as ctx:
+                get_pysaml2_sp_config("SAML_CONFIG")
+            assert "/nonexistent/enc.key" in str(ctx.exception)
+
+    def test_invalid_decryption_key_fails_at_load(self: Self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_key = Path(tmp) / "bad.key"
+            bad_key.write_text("this is not a pem key")
+            self._bad_sp_settings(
+                tmp, f"SAML_CONFIG['encryption_keypairs'] = [{{'key_file': {str(bad_key)!r}, 'cert_file': 'x'}}]\n"
+            )
+            with self.assertRaises(ConfigurationError) as ctx:
+                get_pysaml2_sp_config("SAML_CONFIG")
+            assert "could not be loaded" in str(ctx.exception)
+
+    def test_invalid_signing_key_fails_at_load(self: Self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_key = Path(tmp) / "bad_signing.key"
+            bad_key.write_text("this is not a pem key")
+            self._bad_sp_settings(
+                tmp,
+                f"SAML_CONFIG['key_file'] = {str(bad_key)!r}\n"
+                "SAML_CONFIG['service']['sp']['authn_requests_signed'] = True\n",
+            )
+            with self.assertRaises(ConfigurationError) as ctx:
+                get_pysaml2_sp_config("SAML_CONFIG")
+            assert "signing key" in str(ctx.exception)
+
+    def test_broken_key_not_hidden_by_mongo_outage(self: Self) -> None:
+        # the keys are checked before the Mongo backed caches exist, Mongo being down must not hide a key fault
+        with tempfile.TemporaryDirectory() as tmp:
+            self._bad_sp_settings(
+                tmp, "SAML_CONFIG['encryption_keypairs'] = [{'key_file': '/nonexistent/enc.key', 'cert_file': 'x'}]\n"
+            )
+            with mock.patch("auth_server.saml2._build_saml2_sp", side_effect=ServerSelectionTimeoutError("no mongo")):
+                with self.assertRaises(ConfigurationError):
+                    with TestClient(self.app):
+                        pass
+
     def test_startup_config_error_not_hidden_by_mongo_outage(self: Self) -> None:
         # the settings are checked before the Mongo backed SP is built, Mongo being down must not hide the error
         with tempfile.TemporaryDirectory() as tmp:
