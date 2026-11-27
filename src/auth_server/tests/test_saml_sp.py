@@ -1834,6 +1834,50 @@ class TestSAMLSP(TestCase):
                 get_pysaml2_sp_config("SAML_CONFIG")
             assert "assertion_consumer_service" in str(ctx.exception)
 
+    def test_either_signature_option_with_both_off_fails_at_load(self: Self) -> None:
+        # pysaml2 style "either signature" policy: the compat client ignores it, refuse it and not accept unsigned
+        for value in (True, "true", "1"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                get_pysaml2_sp_config.cache_clear()
+                self._bad_sp_settings(
+                    tmp,
+                    "SAML_CONFIG['service']['sp']['want_response_signed'] = False\n"
+                    "SAML_CONFIG['service']['sp']['want_assertions_signed'] = False\n"
+                    f"SAML_CONFIG['service']['sp']['want_assertions_or_response_signed'] = {value!r}\n",
+                )
+                with self.assertRaises(ConfigurationError) as ctx:
+                    get_pysaml2_sp_config("SAML_CONFIG")
+                assert "want_assertions_or_response_signed" in str(ctx.exception)
+
+    def test_either_signature_option_with_one_required_is_allowed(self: Self) -> None:
+        # one of the two is enforced by the client, which satisfies "either", so this is not a downgrade
+        with tempfile.TemporaryDirectory() as tmp:
+            self._bad_sp_settings(
+                tmp,
+                "SAML_CONFIG['service']['sp']['want_response_signed'] = True\n"
+                "SAML_CONFIG['service']['sp']['want_assertions_signed'] = False\n"
+                "SAML_CONFIG['service']['sp']['want_assertions_or_response_signed'] = True\n",
+            )
+            assert get_pysaml2_sp_config("SAML_CONFIG").want_response_signed is True
+
+    def test_either_signature_option_unsigned_response_not_accepted(self: Self) -> None:
+        # the end to end guarantee: such settings can never end up accepting an unsigned response, the SP does not
+        # even build, so there is nothing that answers the ACS request
+        with tempfile.TemporaryDirectory() as tmp:
+            self._bad_sp_settings(
+                tmp,
+                "SAML_CONFIG['service']['sp']['want_response_signed'] = False\n"
+                "SAML_CONFIG['service']['sp']['want_assertions_signed'] = False\n"
+                "SAML_CONFIG['service']['sp']['want_assertions_or_response_signed'] = True\n",
+            )
+            self.config["saml2_single_idp"] = self.test_idp
+            self._update_app_config(config=self.config)
+            unsigned = self._generate_auth_response(
+                request_id="id-unsigned", saml_response_tpl=self.saml_response_tpl_success
+            )
+            with self.assertRaises(ConfigurationError):
+                self._post_saml_response(unsigned)
+
     def test_startup_config_error_not_hidden_by_mongo_outage(self: Self) -> None:
         # the settings are checked before the Mongo backed SP is built, Mongo being down must not hide the error
         with tempfile.TemporaryDirectory() as tmp:

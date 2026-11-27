@@ -142,6 +142,9 @@ Things to be aware of when upgrading from pysaml2:
   production IdP before rollout.
 - XMLDSig verification runs in pygamlastan's native code, pinned exactly (`pygamlastan==0.7.0`). The signature tests
   in `test_saml_sp.py` are its acceptance test, run them when bumping the pin.
+- `want_assertions_or_response_signed` (either signature is enough) is not supported, the SAML client ignores it. With
+  `want_response_signed` and `want_assertions_signed` both `False` the settings are refused at load, because they
+  would accept unsigned responses. Set one of the two to `True`.
 - `eduPersonTargetedID` is not supported, the compat layer does not deliver NameID valued attributes. An assertion
   with neither `eduPersonPrincipalName` nor `eduPersonUniqueId` is rejected (HTTP 400), as no subject identity
   could be put in the token.

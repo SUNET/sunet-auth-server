@@ -562,6 +562,17 @@ def load_sp_config(settings: dict[str, Any]) -> SPConfig:
     return conf
 
 
+def _settings_bool(value: Any) -> bool:
+    """Read a boolean setting like the compat loader does, "false" and "0" are not true"""
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off", ""}:
+            return False
+    return bool(value)
+
+
 def validate_sp_config(sp_config: SPConfig, source: Path | str | None) -> None:
     """
     Check what the SP can not work without. The compat loader and client accept a missing entity id or ACS endpoint
@@ -573,6 +584,19 @@ def validate_sp_config(sp_config: SPConfig, source: Path | str | None) -> None:
     if not any(url for url, _binding in sp_config.acs_endpoints):
         raise ConfigurationError(
             f"{source}: no assertion_consumer_service endpoint in service.sp.endpoints in the SAML settings"
+        )
+    # pysaml2 can require either signature with want_assertions_or_response_signed. The compat client only knows the
+    # two separate requirements and ignores this option, so with both of those off unsigned responses would be
+    # accepted although the settings ask for a signature. Refuse that instead of silently downgrading.
+    if (
+        _settings_bool(sp_config.getattr("want_assertions_or_response_signed", "sp"))
+        and not sp_config.want_response_signed
+        and not sp_config.want_assertions_signed
+    ):
+        raise ConfigurationError(
+            f"{source}: want_assertions_or_response_signed is not supported (it is ignored by the SAML client) and "
+            "want_response_signed and want_assertions_signed are both False, which would accept unsigned responses. "
+            "Set want_response_signed or want_assertions_signed to True."
         )
 
 
