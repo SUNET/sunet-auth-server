@@ -1911,6 +1911,32 @@ class TestSAMLSP(TestCase):
                 get_pysaml2_sp_config("SAML_CONFIG")
             assert "signing key" in str(ctx.exception)
 
+    def test_signed_authn_requests_without_key_file_fails_at_load(self: Self) -> None:
+        # the signing key is only read on the first signed request, a missing key_file must fail the deploy
+        for value in (True, "true"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                get_pysaml2_sp_config.cache_clear()
+                self._bad_sp_settings(
+                    tmp,
+                    "SAML_CONFIG.pop('key_file', None)\n"
+                    "SAML_CONFIG.pop('encryption_keypairs', None)\n"
+                    f"SAML_CONFIG['service']['sp']['authn_requests_signed'] = {value!r}\n",
+                )
+                with self.assertRaises(ConfigurationError) as ctx:
+                    get_pysaml2_sp_config("SAML_CONFIG")
+                assert "authn_requests_signed" in str(ctx.exception)
+                assert "key_file" in str(ctx.exception)
+
+    def test_unsigned_authn_requests_without_key_file_is_allowed(self: Self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self._bad_sp_settings(
+                tmp,
+                "SAML_CONFIG.pop('key_file', None)\n"
+                "SAML_CONFIG.pop('encryption_keypairs', None)\n"
+                "SAML_CONFIG['service']['sp']['authn_requests_signed'] = False\n",
+            )
+            assert get_pysaml2_sp_config("SAML_CONFIG").authn_requests_signed is False
+
     def test_broken_key_not_hidden_by_mongo_outage(self: Self) -> None:
         # the keys are checked before the Mongo backed caches exist, Mongo being down must not hide a key fault
         with tempfile.TemporaryDirectory() as tmp:
