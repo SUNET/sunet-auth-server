@@ -132,10 +132,11 @@ then built on first use. If Mongo can not be reached while handling a SAML reque
 
 Things to be aware of when upgrading from pysaml2:
 
-- `want_response_signed` and `want_assertions_signed` both default to `True` as in pysaml2 (pygamlastan itself
-  defaults `want_assertions_signed` to `False`). Set them explicitly in the `sp` section of the settings to
-  override. pygamlastan treats both as hard requirements, so an IdP that signs only the assertion needs
-  `want_response_signed: False`, and an IdP that signs only the Response needs `want_assertions_signed: False`.
+- `want_response_signed` defaults to `True` and `want_assertions_signed` to `False`, the same as pysaml2 and as
+  pygamlastan itself (they are set explicitly when the settings omit them). Set them in the `sp` section of the
+  settings to override. pygamlastan treats each as a hard requirement, so an IdP that signs only the assertion needs
+  `want_response_signed: False` and `want_assertions_signed: True`, and a deployment that must have both signatures
+  sets `want_assertions_signed: True`.
   Setting BOTH to `False` disables all signature verification (an unsigned response is accepted): this is
   permissive, only for tests, and must never be used in production. A CRITICAL line naming the settings file is
   logged at load when both are `False` and `testing` is not set. Validate a real signed response from each

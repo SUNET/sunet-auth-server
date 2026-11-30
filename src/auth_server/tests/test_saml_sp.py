@@ -1528,9 +1528,10 @@ class TestSAMLSP(TestCase):
         self._update_app_config(config=self.config)
         with self.assertNoLogs("auth_server.saml2", level="WARNING"):
             sp_config = get_pysaml2_sp_config("SAML_CONFIG")
-        # neither want_*_signed is set in these settings, they default to the pysaml2 defaults
+        # neither want_*_signed is set in these settings, they default to the pysaml2 defaults (Response signed
+        # required, Assertion signed not required)
         assert sp_config.want_response_signed is True
-        assert sp_config.want_assertions_signed is True
+        assert sp_config.want_assertions_signed is False
 
     def test_settings_unsigned_fixture_disables_signature_checks(self: Self) -> None:
         # guard: the default test settings turn signature checks off, only the signed fixture is secure
@@ -1540,8 +1541,9 @@ class TestSAMLSP(TestCase):
         self.config["pysaml2_config_path"] = f"{self.datadir}/saml2_settings_signed.py"
         self._update_app_config(config=self.config)
         sp_config = get_pysaml2_sp_config("SAML_CONFIG")
+        # the pysaml2 defaults
         assert sp_config.want_response_signed is True
-        assert sp_config.want_assertions_signed is True
+        assert sp_config.want_assertions_signed is False
 
     def _sign_saml_response(
         self: Self,
@@ -1657,7 +1659,7 @@ class TestSAMLSP(TestCase):
         assert "SAML response signature is invalid" in response.json()["detail"]
 
     def test_saml_acs_signed_assertion_only(self: Self) -> None:
-        # default settings require both signatures, an assertion only signed response is refused
+        # with both signatures required (explicitly), an assertion only signed response is refused
         auth_req_ref = self._start_authn_signed()
         signed = self._sign_saml_response(
             self._generate_auth_response(request_id=auth_req_ref, saml_response_tpl=self.saml_response_tpl_success),
@@ -1674,6 +1676,29 @@ class TestSAMLSP(TestCase):
             sign_response=False,
         )
         assert self._post_saml_response(signed).status_code == 303
+
+    def test_saml_acs_pysaml2_defaults_signed_response_with_unsigned_assertion(self: Self) -> None:
+        # an unchanged settings file that omits both options: pysaml2 required the Response to be signed and not the
+        # Assertion, so a signed Response with an unsigned Assertion was accepted before the upgrade and must be now
+        self.config["pysaml2_config_path"] = f"{self.datadir}/saml2_settings_signed.py"
+        auth_req_ref = self._start_authn()
+        signed = self._sign_saml_response(
+            self._generate_auth_response(request_id=auth_req_ref, saml_response_tpl=self.saml_response_tpl_success),
+            sign_assertion=False,
+        )
+        assert self._post_saml_response(signed).status_code == 303
+
+    def test_saml_acs_pysaml2_defaults_unsigned_response_refused(self: Self) -> None:
+        # with the defaults the Response signature is required, a signed Assertion alone is not enough
+        self.config["pysaml2_config_path"] = f"{self.datadir}/saml2_settings_signed.py"
+        auth_req_ref = self._start_authn()
+        signed = self._sign_saml_response(
+            self._generate_auth_response(request_id=auth_req_ref, saml_response_tpl=self.saml_response_tpl_success),
+            sign_response=False,
+        )
+        response = self._post_saml_response(signed)
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Bad SAML response: SAML response is not verified"
 
     def test_saml_acs_signed_response_only(self: Self) -> None:
         auth_req_ref = self._start_authn_signed()

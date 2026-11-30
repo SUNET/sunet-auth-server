@@ -650,12 +650,12 @@ def get_pysaml2_sp_config(name: str) -> SPConfig:
         )
 
     settings = module.__getattribute__(name)
-    # pygamlastan defaults want_assertions_signed to False, pysaml2 defaulted both want_response_signed and
-    # want_assertions_signed to True. Keep the pysaml2 defaults so a settings file written for pysaml2 is not
-    # silently loosened (or tightened) by the swap. Explicit settings win.
+    # pysaml2 defaults (client_base.py in v7.5.4): want_response_signed True, want_assertions_signed False. The compat
+    # loader uses the same defaults, set them explicitly anyway so a change in the shim can not silently change what an
+    # unchanged settings file accepts. Explicit settings win.
     sp_settings = settings.setdefault("service", {}).setdefault("sp", {})
     sp_settings.setdefault("want_response_signed", True)
-    sp_settings.setdefault("want_assertions_signed", True)
+    sp_settings.setdefault("want_assertions_signed", False)
     sp_config = load_sp_config(settings)
     validate_sp_config(sp_config, config.pysaml2_config_path)
     # check the normalized flags, the settings can hold strings like "false" or "0" that pygamlastan converts to False
