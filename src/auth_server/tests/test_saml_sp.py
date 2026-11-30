@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from os import environ
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, NoReturn, Self
 from unittest import TestCase, mock
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
@@ -290,7 +290,7 @@ class TestSAMLSP(TestCase):
         self.client = None  # type: ignore
         self._clear_lru_cache()
         # Clear saml caches
-        self.outstanding_queries_cache._db._drop_whole_collection()
+        self.outstanding_queries_cache._drop_collections()
         self.authentication_request_cache._db._drop_whole_collection()
         # Clear environment variables
         environ.clear()
@@ -588,6 +588,39 @@ class TestSAMLSP(TestCase):
         assert self.outstanding_queries_cache.get_idp("id-new") == self.test_idp
         assert self.outstanding_queries_cache.get("id-unknown") is None
 
+    def test_outstanding_queries_old_worker_compatible(self: Self) -> None:
+        # the old collection only holds plain strings so a worker from before the upgrade can read and delete it
+        self.outstanding_queries_cache.set("id-new", "authn-ref", idp=self.test_idp)
+        raw = self.outstanding_queries_cache._db._coll.find_one({"lookup_key": "id-new"})
+        assert raw is not None
+        assert raw["data"] == "authn-ref"
+        # simulated pre-upgrade get: asserts str
+        assert "id-new" in self.outstanding_queries_cache
+        old_value = self.outstanding_queries_cache["id-new"]
+        assert isinstance(old_value, str)
+        assert list(self.outstanding_queries_cache) == ["authn-ref"]
+        assert len(self.outstanding_queries_cache) == 1
+        # the IdP lives in its own collection
+        idp_raw = self.outstanding_queries_cache._idps._db._coll.find_one({"lookup_key": "id-new"})
+        assert idp_raw is not None
+        assert idp_raw["data"] == self.test_idp
+        assert self.outstanding_queries_cache.get_idp("id-new") == self.test_idp
+        # old worker delete only touches the old collection, the IdP entry left behind is harmless
+        del self.outstanding_queries_cache["id-new"]
+        assert self.outstanding_queries_cache.get("id-new") is None
+        # no IdP given, no IdP entry
+        self.outstanding_queries_cache.set("id-none", "authn-ref", idp=None)
+        assert self.outstanding_queries_cache.get_idp("id-none") is None
+
+    def test_outstanding_queries_delete_removes_both(self: Self) -> None:
+        self.outstanding_queries_cache.set("id-new", "authn-ref", idp=self.test_idp)
+        self.outstanding_queries_cache.delete("id-new")
+        assert "id-new" not in self.outstanding_queries_cache
+        assert "id-new" not in self.outstanding_queries_cache._idps
+        assert self.outstanding_queries_cache.get_idp("id-new") is None
+        # deleting something unknown is fine
+        self.outstanding_queries_cache.delete("id-new")
+
     def test_saml_acs_legacy_outstanding_query(self: Self) -> None:
         # a request sent before the upgrade, with only one IdP configured the IdP does not need to be known
         self.config["saml2_single_idp"] = self.test_idp
@@ -642,7 +675,7 @@ class TestSAMLSP(TestCase):
         ]:
             with self.subTest(idp=idp):
                 assert self._start_authn_with_discovery(idp).startswith(sso_url)
-                self.outstanding_queries_cache._db._drop_whole_collection()
+                self.outstanding_queries_cache._drop_collections()
 
     def test_two_idps_acs(self: Self) -> None:
         self.config["pysaml2_config_path"] = f"{self.datadir}/saml2_settings_two_idps.py"
@@ -1755,7 +1788,7 @@ class TestSAMLSP(TestCase):
         assert response.status_code == 400
         assert response.json()["detail"] == "Bad SAML response: SAML response is not verified"
         # accepted when only the assertion has to be signed
-        self.outstanding_queries_cache._db._drop_whole_collection()
+        self.outstanding_queries_cache._drop_collections()
         auth_req_ref = self._start_authn_signed(want_response_signed=False, want_assertions_signed=True)
         signed = self._sign_saml_response(
             self._generate_auth_response(request_id=auth_req_ref, saml_response_tpl=self.saml_response_tpl_success),
@@ -1796,7 +1829,7 @@ class TestSAMLSP(TestCase):
         assert response.status_code == 400
         assert response.json()["detail"] == "Bad SAML response: SAML response is not verified"
         # accepted when only the response has to be signed
-        self.outstanding_queries_cache._db._drop_whole_collection()
+        self.outstanding_queries_cache._drop_collections()
         auth_req_ref = self._start_authn_signed(want_response_signed=True, want_assertions_signed=False)
         signed = self._sign_saml_response(
             self._generate_auth_response(request_id=auth_req_ref, saml_response_tpl=self.saml_response_tpl_success),
@@ -1842,7 +1875,7 @@ class TestSAMLSP(TestCase):
         # Mongo down before the SP exists: concurrent callers share one build and its exception, not one each
         calls = 0
 
-        def slow_failing_build(*args: Any, **kwargs: Any) -> Any:
+        def slow_failing_build(*args: object, **kwargs: object) -> NoReturn:
             nonlocal calls
             calls += 1
             time.sleep(0.3)

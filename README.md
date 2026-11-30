@@ -189,8 +189,10 @@ Things to be aware of when upgrading from pysaml2:
 - Trust model: the IdP allow-list check in `/saml2/sp/discovery-response` applies only when the settings enumerate
   `idp`. With metadata/MDQ-only settings any IdP in that metadata is trusted, so the metadata source (the
   federation) decides which IdPs are accepted. Entities without an IDPSSODescriptor are always refused.
-- Responses are only accepted from the IdP the request was sent to. Outstanding requests stored before the
-  upgrade do not know their IdP, they are only accepted when the IdP can be determined from the settings (one IdP).
+- Responses are only accepted from the IdP the request was sent to. The IdP is stored per request id in
+  the collection `saml_outstanding_query_idps`, next to the unchanged string-valued `pysaml2_outstanding_queries`, so
+  workers from before the upgrade can still handle those requests. Outstanding requests without an IdP entry
+  (stored before the upgrade) do not know their IdP, they are only accepted when the IdP can be determined from the settings (one IdP).
 - Assertion replay protection is stored in MongoDB (collection `saml_replay_cache`), shared by all workers.
 - `xmlsec_binary` and `attribute_map_dir` in the settings are ignored. No identity (session) cache is kept, as
   single logout is not used.

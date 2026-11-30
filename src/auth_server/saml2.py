@@ -173,43 +173,49 @@ class OutstandingQueriesCache(MongoCache):
         db_client: MongoClient,
         db_name: str = "auth_server",
         collection: str = "pysaml2_outstanding_queries",
+        idp_collection: str = "saml_outstanding_query_idps",
         expire_after: timedelta = timedelta(hours=1),
     ) -> None:
         super().__init__(db_client=db_client, db_name=db_name, collection=collection, expire_after=expire_after)
-
-    def _entry(self: Self, saml2_session_id: str) -> dict[str, Any] | None:
-        try:
-            ret = self[saml2_session_id]
-        except KeyError:
-            return None
-        if isinstance(ret, str):
-            # entries written before the IdP was stored are just the authn request reference
-            return {"authn_ref": ret, "idp": None}
-        assert isinstance(ret, dict)
-        return ret
+        # request id -> IdP entity id, missing means the IdP is unknown (query written by an older worker)
+        self._idps = MongoCache(
+            db_client=db_client, db_name=db_name, collection=idp_collection, expire_after=expire_after
+        )
 
     def get(self: Self, saml2_session_id: str, default: str | None = None) -> str | None:  # type: ignore[override]
         """Get the authn request reference for a saml request id"""
-        entry = self._entry(saml2_session_id)
-        if entry is None:
-            return default
-        authn_ref = entry["authn_ref"]
-        assert isinstance(authn_ref, str)
-        return authn_ref
+        if saml2_session_id in self:
+            ret = self[saml2_session_id]
+            assert isinstance(ret, str)
+            return ret
+        return default
 
     def get_idp(self: Self, saml2_session_id: str) -> str | None:
         """Get the entity id of the IdP a saml request id was sent to, None if unknown"""
-        entry = self._entry(saml2_session_id)
-        if entry is None:
+        try:
+            ret = self._idps[saml2_session_id]
+        except KeyError:
             return None
-        return entry.get("idp")
+        assert isinstance(ret, str)
+        return ret
 
     def set(self: Self, saml2_session_id: str, authn_ref: str, idp: str | None) -> None:
-        self[saml2_session_id] = {"authn_ref": authn_ref, "idp": idp}
+        # The string value in the pysaml2 collection is what workers from before the IdP was stored read and
+        # delete, it must stay a plain string. The IdP is additive metadata in a collection old workers ignore.
+        self[saml2_session_id] = authn_ref
+        if idp is not None:
+            self._idps[saml2_session_id] = idp
 
     def delete(self: Self, saml2_session_id: str) -> None:
         if saml2_session_id in self:
             del self[saml2_session_id]
+        if saml2_session_id in self._idps:
+            del self._idps[saml2_session_id]
+
+    def _drop_collections(self: Self) -> None:
+        """Drop all stored queries. Should ONLY be used in testing."""
+        self._db._drop_whole_collection()
+        self._idps._db._drop_whole_collection()
 
 
 class ExpectedIdPs:
@@ -564,7 +570,7 @@ def load_sp_config(settings: dict[str, Any]) -> SPConfig:
     return conf
 
 
-def _settings_bool(value: Any) -> bool:
+def _settings_bool(value: object) -> bool:
     """Read a boolean setting like the compat loader does, "false" and "0" are not true"""
     if isinstance(value, str):
         normalized = value.strip().lower()
