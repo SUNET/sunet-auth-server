@@ -45,7 +45,13 @@ from auth_server.saml2 import (
     log_safe,
     saml2_module_alias,
 )
-from auth_server.saml2_mdq import LazyMetadataStore, MDQMetadataSource, run_coroutine_sync
+from auth_server.saml2_mdq import (
+    MDQ_CACHE_TTL_SECONDS,
+    MDQ_MAX_STALE_SECONDS,
+    LazyMetadataStore,
+    MDQMetadataSource,
+    run_coroutine_sync,
+)
 from auth_server.testing import MongoTemporaryInstance
 from auth_server.tests.test_app import MockResponse
 
@@ -835,12 +841,80 @@ class TestSAMLSP(TestCase):
             MDQMetadataSource(url="http://mdq.example.com", allow_http=True)
         assert any("allow_http" in line and "unauthenticated" in line for line in logs.output)
 
-    def test_mdq_http_without_allow_http_still_refused_via_config(self: Self) -> None:
+    def test_mdq_http_explicit_allow_http_false_refused_via_config(self: Self) -> None:
         self._set_testing(False)
         with self.assertRaises(RuntimeError):
-            self._mdq_sp_config({"url": "http://mdq.example.com"})
+            self._mdq_sp_config({"url": "http://mdq.example.com", "allow_http": False})
         conf = self._mdq_sp_config({"url": "http://mdq.example.com", "allow_http": True})
         assert len(conf.metadata.mdq_sources) == 1
+
+    def test_mdq_http_without_allow_http_allowed_via_config_with_warning(self: Self) -> None:
+        self._set_testing(False)
+        with self.assertLogs("auth_server.saml2", level="WARNING") as logs:
+            conf = self._mdq_sp_config({"url": "http://mdq.example.com"})
+        assert any("SECURITY" in line and "allow_http" in line for line in logs.output)
+        assert len(conf.metadata.mdq_sources) == 1
+        assert conf.metadata.mdq_sources[0].cert is None
+
+    def test_mdq_https_without_allow_http_no_compat_warning(self: Self) -> None:
+        self._set_testing(False)
+        with self.assertLogs("auth_server.saml2", level="INFO") as logs:
+            self._mdq_sp_config({"url": "https://mdq.example.com"})
+        assert not any("SECURITY" in line for line in logs.output)
+
+    def test_mdq_freshness_period_sets_ttl(self: Self) -> None:
+        for period, expected in (("P0Y0M0DT0H10M0S", 600.0), ("PT1H30M", 5400.0)):
+            conf = self._mdq_sp_config({"url": "https://mdq.example.com", "freshness_period": period})
+            assert conf.metadata.mdq_sources[0].ttl == expected
+        conf = self._mdq_sp_config({"url": "https://mdq.example.com"})
+        assert conf.metadata.mdq_sources[0].ttl == MDQ_CACHE_TTL_SECONDS
+
+    def test_mdq_freshness_period_invalid_refused(self: Self) -> None:
+        for value in ("bogus", "600", 600, "10:00", "PT0S", "-PT10M", "P2D", "P99999999Y", None, True):
+            with self.subTest(value=value):
+                with self.assertRaises(SourceNotFound) as cm:
+                    self._mdq_sp_config({"url": "https://mdq.example.com", "freshness_period": value})
+                assert "freshness_period" in str(cm.exception)
+
+    def test_mdq_freshness_period_capped_by_valid_until(self: Self) -> None:
+        conf = self._mdq_sp_config({"url": "http://mdq.example.com", "freshness_period": "PT10M"})
+        source = conf.metadata.mdq_sources[0]
+        assert source.ttl == 600.0
+        xml = self._signed_metadata(valid_until=datetime.now(UTC) + timedelta(days=30))
+        assert self._mdq_lookup(source, xml) is not None
+        entry = source._cache[self.test_idp]
+        assert entry.refresh_at - time.monotonic() <= 600.0
+        assert entry.drop_at - entry.refresh_at <= MDQ_MAX_STALE_SECONDS
+        # validUntil nearer than the ttl wins
+        source = self._mdq_sp_config(
+            {"url": "http://mdq.example.com", "freshness_period": "PT10M"}
+        ).metadata.mdq_sources[0]
+        xml = self._signed_metadata(valid_until=datetime.now(UTC) + timedelta(seconds=120))
+        assert self._mdq_lookup(source, xml) is not None
+        assert source._cache[self.test_idp].refresh_at - time.monotonic() <= 120.0
+
+    def test_mdq_puppet_template_metadata_block_loads(self: Self) -> None:
+        self._set_testing(False)
+        entry = {"url": "http://pyff:8080", "freshness_period": "P0Y0M0DT0H10M0S"}
+        with self.assertLogs("auth_server.saml2", level="WARNING") as logs:
+            conf = self._mdq_sp_config(entry)
+        assert len(conf.metadata.mdq_sources) == 1
+        source = conf.metadata.mdq_sources[0]
+        assert source.url == "http://pyff:8080"
+        assert source.ttl == 600.0
+        assert source.cert is None
+        assert any("SECURITY" in line for line in logs.output)
+
+    def test_puppet_template_settings_load(self: Self) -> None:
+        self._set_testing(False)
+        self.config["pysaml2_config_path"] = f"{self.datadir}/saml2_settings_puppet.py"
+        self._update_app_config(config=self.config)
+        conf = get_pysaml2_sp_config("SAML_CONFIG")
+        assert conf.entityid == "http://test.localhost/metadata"
+        assert isinstance(conf.metadata, LazyMetadataStore)
+        assert len(conf.metadata.mdq_sources) == 1
+        assert conf.metadata.mdq_sources[0].ttl == 600.0
+        assert "saml2" not in sys.modules
 
     def test_mdq_default_does_not_pass_ssl(self: Self) -> None:
         assert "ssl" not in self._mdq_get_kwargs(MDQMetadataSource(url="https://mdq.example.com"))

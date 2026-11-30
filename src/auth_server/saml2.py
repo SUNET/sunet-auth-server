@@ -21,7 +21,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Annotated, Any, NewType, Self
 
-from pydantic import AnyUrl, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AnyUrl, BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, ValidationError
 from pygamlastan import SamlCryptoError
 from pygamlastan import xml as pg_xml
 from pygamlastan.compat import saml2 as saml2_compat
@@ -41,7 +41,13 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from auth_server.config import AuthServerConfig, ConfigurationError, load_config
 from auth_server.db.client import create_sync_mongo_client
 from auth_server.db.mongo_cache import MongoCache
-from auth_server.saml2_mdq import LazyMetadataStore, LazySPConfig, MDQMetadataSource, reload_metadata_source
+from auth_server.saml2_mdq import (
+    MDQ_CACHE_TTL_SECONDS,
+    LazyMetadataStore,
+    LazySPConfig,
+    MDQMetadataSource,
+    reload_metadata_source,
+)
 from auth_server.time_utils import utc_now
 
 __author__ = "lundberg"
@@ -510,7 +516,32 @@ def saml2_module_alias() -> Iterator[set[str]]:
         sys.modules.update(previous)
 
 
-MDQ_SETTING_KEYS = frozenset({"url", "cert", "allow_http", "tls_ca", "tls_verify"})
+MDQ_SETTING_KEYS = frozenset({"url", "cert", "allow_http", "tls_ca", "tls_verify", "freshness_period"})
+# upper bound so a revoked/rotated IdP key is picked up within a day even if validUntil is far away
+MDQ_MAX_FRESHNESS_SECONDS = 24 * 3600.0
+
+_DURATION_ADAPTER = TypeAdapter(timedelta)
+
+
+def _parse_freshness_period(value: object, url: str) -> float:
+    """
+    Parse an MDQ freshness_period setting (ISO 8601 duration, e.g. 'PT10M' or 'P0Y0M0DT0H10M0S') to seconds.
+
+    pysaml2 uses this as the MDQ cache lifetime. The default stays MDQ_CACHE_TTL_SECONDS (1h). The cache entry is still
+    capped by validUntil, and max_stale applies on top.
+    """
+    msg = f"mdq setting freshness_period for {url} must be an ISO 8601 duration like 'PT10M', got {value!r}"
+    if not isinstance(value, str) or not value.strip().startswith("P"):
+        raise SourceNotFound(msg)
+    try:
+        seconds = _DURATION_ADAPTER.validate_python(value.strip()).total_seconds()
+    except ValidationError as e:
+        raise SourceNotFound(msg) from e
+    if seconds <= 0:
+        raise SourceNotFound(f"mdq setting freshness_period for {url} must be positive, got {value!r}")
+    if seconds > MDQ_MAX_FRESHNESS_SECONDS:
+        raise SourceNotFound(f"mdq setting freshness_period for {url} must be at most 1 day (P1D), got {value!r}")
+    return seconds
 
 
 def load_sp_config(settings: dict[str, Any]) -> SPConfig:
@@ -557,14 +588,32 @@ def load_sp_config(settings: dict[str, Any]) -> SPConfig:
         for key in ("allow_http", "tls_verify"):
             if key in mdq and not isinstance(mdq[key], bool):
                 raise SourceNotFound(f"mdq setting {key} for {mdq['url']} must be a boolean, got {mdq[key]!r}")
-        logger.info(f"Using MDQ server {mdq['url']} for SAML2 metadata")
+        url = str(mdq["url"])
+        allow_http = mdq.get("allow_http")
+        if allow_http is None:
+            # compat: the deployed settings use a plain http MDQ url without a cert and can not change for this release.
+            # An explicit allow_http: False still refuses it.
+            allow_http = True
+            if mdq.get("cert") is None and not url.lower().startswith("https://"):
+                logger.warning(
+                    f"SECURITY: MDQ source {url} uses plain http without a cert and allow_http is not set, allowing it "
+                    "for compatibility. Its metadata (IdP signing keys) is unauthenticated. Use https or pin a cert, "
+                    "or set allow_http: False to refuse it. This default will change."
+                )
+        ttl = (
+            _parse_freshness_period(mdq["freshness_period"], url)
+            if "freshness_period" in mdq
+            else MDQ_CACHE_TTL_SECONDS
+        )
+        logger.info(f"Using MDQ server {url} for SAML2 metadata (cache ttl {ttl:.0f}s)")
         store.add_mdq_source(
             MDQMetadataSource(
-                url=str(mdq["url"]),
+                url=url,
                 cert=mdq.get("cert"),
-                allow_http=mdq.get("allow_http", False),
+                allow_http=allow_http,
                 tls_ca=mdq.get("tls_ca"),
                 tls_verify=mdq.get("tls_verify", True),
+                ttl=ttl,
             )
         )
     conf.metadata = store
