@@ -2055,6 +2055,31 @@ class TestSAMLSP(TestCase):
                 get_pysaml2_sp_config("SAML_CONFIG")
             assert "signing key" in str(ctx.exception)
 
+    def test_missing_cert_file_fails_at_load(self: Self) -> None:
+        # the metadata endpoint reads the certificates, a missing one used to pass startup and return 500 later
+        cases = {
+            "cert_file": "SAML_CONFIG['cert_file'] = '/nonexistent/sp.crt'\n",
+            "encryption_keypairs cert_file": (
+                "SAML_CONFIG['encryption_keypairs'][0]['cert_file'] = '/nonexistent/enc.crt'\n"
+            ),
+        }
+        for name, body in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
+                get_pysaml2_sp_config.cache_clear()
+                self._bad_sp_settings(tmp, body)
+                with self.assertRaises(ConfigurationError) as ctx:
+                    get_pysaml2_sp_config("SAML_CONFIG")
+                assert "metadata could not be generated" in str(ctx.exception)
+
+    def test_unreadable_cert_file_not_hidden_by_mongo_outage(self: Self) -> None:
+        # startup regression: the metadata is generated before the Mongo backed SP is built
+        with tempfile.TemporaryDirectory() as tmp:
+            self._bad_sp_settings(tmp, "SAML_CONFIG['cert_file'] = '/nonexistent/sp.crt'\n")
+            with mock.patch("auth_server.saml2._build_saml2_sp", side_effect=ServerSelectionTimeoutError("no mongo")):
+                with self.assertRaises(ConfigurationError):
+                    with TestClient(self.app):
+                        pass
+
     def test_signed_authn_requests_without_key_file_fails_at_load(self: Self) -> None:
         # the signing key is only read on the first signed request, a missing key_file must fail the deploy
         for value in (True, "true"):

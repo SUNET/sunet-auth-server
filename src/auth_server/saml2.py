@@ -29,6 +29,7 @@ from pygamlastan.compat.saml2 import BINDING_HTTP_POST, BINDING_HTTP_REDIRECT, S
 from pygamlastan.compat.saml2.client import Saml2Client
 from pygamlastan.compat.saml2.config import SPConfig
 from pygamlastan.compat.saml2.mdstore import SourceNotFound
+from pygamlastan.compat.saml2.metadata import entity_descriptor
 from pygamlastan.compat.saml2.response import AuthnResponse, SignatureError, StatusError, UnsolicitedResponse
 from pygamlastan.compat.saml2.saml import Subject
 from pygamlastan.compat.saml2.sigver import MissingKey
@@ -609,6 +610,20 @@ def _validate_key_material(sp_config: SPConfig, source: Path | str | None) -> No
             raise ConfigurationError(f"{source}: signing key {sp_config.key_file!r} could not be loaded: {e}") from e
 
 
+def _validate_sp_metadata(sp_config: SPConfig, source: Path | str | None) -> None:
+    """
+    Generate the SP metadata once, the way the metadata endpoint does.
+
+    That reads the certificates (cert_file and the cert_file of every encryption keypair), which the key validation
+    does not load. A missing or unreadable certificate would otherwise pass startup and return 500 from the metadata
+    endpoint (and fail the SP's metadata consumers) later.
+    """
+    try:
+        entity_descriptor(sp_config).to_string()
+    except Exception as e:
+        raise ConfigurationError(f"{source}: the SP metadata could not be generated from the SAML settings: {e}") from e
+
+
 def validate_sp_config(sp_config: SPConfig, source: Path | str | None) -> None:
     """
     Check what the SP can not work without. The compat loader and client accept a missing entity id or ACS endpoint
@@ -622,6 +637,7 @@ def validate_sp_config(sp_config: SPConfig, source: Path | str | None) -> None:
             f"{source}: no assertion_consumer_service endpoint in service.sp.endpoints in the SAML settings"
         )
     _validate_key_material(sp_config, source)
+    _validate_sp_metadata(sp_config, source)
     # pysaml2 can require either signature with want_assertions_or_response_signed. The compat client only knows the
     # two separate requirements and ignores this option, so with both of those off unsigned responses would be
     # accepted although the settings ask for a signature. Refuse that instead of silently downgrading.
