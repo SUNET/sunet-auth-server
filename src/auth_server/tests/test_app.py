@@ -1655,6 +1655,69 @@ class TestAuthServer(TestCase):
         assert claims["saml_issuer"] == "https://idp.example.com"
         assert claims["saml_eppn"] == "test@example.com"
 
+    def _jws_interaction_grant(self: Self) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
+        """Start a pending JWS grant, return the continue object, the JWS header and the request headers."""
+        self.config["auth_flows"] = json.dumps(["InteractionFlow"])
+        self._update_app_config(config=self.config)
+
+        client_key_dict = self.client_jwk.export_public(as_dict=True)
+        client_jwk = ECJWK(**client_key_dict)
+        req = GrantRequest(
+            client=Client(key=Key(proof=Proof(method=ProofMethod.JWS), jwk=client_jwk)),
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+            interact=InteractionRequest(start=[StartInteractionMethod.REDIRECT]),
+        )
+        jws_header = {
+            "typ": SupportedJWSType.JWS,
+            "alg": SupportedAlgorithms.ES256.value,
+            "kid": self.client_jwk.key_id,
+            "htm": SupportedHTTPMethods.POST.value,
+            "uri": "http://testserver/transaction",
+            "created": int(utc_now().timestamp()),
+        }
+        _jws = jws.JWS(payload=req.json(exclude_unset=True))
+        _jws.add_signature(key=self.client_jwk, protected=json.dumps(jws_header))
+        client_header = {"Content-Type": "application/jose+json"}
+        response = self.client.post("/transaction", content=_jws.serialize(compact=True), headers=client_header)
+        assert response.status_code == 200
+        return response.json()["continue"], jws_header, client_header
+
+    def _jws_continue_delete(
+        self: Self,
+        continue_response: dict[str, Any],
+        jws_header: dict[str, Any],
+        client_header: dict[str, str],
+        htm: str,
+    ) -> httpx.Response:
+        # DELETE has no content: the client sends an attached JWS with an empty payload
+        jws_header = {**jws_header, "htm": htm, "uri": continue_response["uri"], "created": int(utc_now().timestamp())}
+        access_token_hash = hash_with(SHA256(), continue_response["access_token"]["value"].encode())
+        jws_header["ath"] = base64.urlsafe_b64encode(access_token_hash).decode("ascii").rstrip("=")
+        _jws = jws.JWS(payload=b"")
+        _jws.add_signature(key=self.client_jwk, protected=json.dumps(jws_header))
+        headers = {**client_header, "Authorization": f"GNAP {continue_response['access_token']['value']}"}
+        return self.client.request(
+            "DELETE", continue_response["uri"], content=_jws.serialize(compact=True), headers=headers
+        )
+
+    def test_transaction_jws_continue_revoke(self: Self) -> None:
+        continue_response, jws_header, client_header = self._jws_interaction_grant()
+
+        response = self._jws_continue_delete(continue_response, jws_header, client_header, htm="DELETE")
+        assert response.status_code == 204
+
+        # the grant is gone
+        response = self._jws_continue_delete(continue_response, jws_header, client_header, htm="DELETE")
+        assert response.status_code != 204
+
+    def test_transaction_jws_continue_revoke_htm_mismatch(self: Self) -> None:
+        continue_response, jws_header, client_header = self._jws_interaction_grant()
+
+        # a JWS made for POST must not be accepted for a DELETE request
+        response = self._jws_continue_delete(continue_response, jws_header, client_header, htm="POST")
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_client"
+
     def test_transaction_jws_continue_redirect_finish(self: Self) -> None:
         self.config["auth_flows"] = json.dumps(["InteractionFlow"])
         self._update_app_config(config=self.config)

@@ -40,6 +40,7 @@ class SupportedAlgorithms(StrEnum):
 
 class SupportedHTTPMethods(StrEnum):
     POST = "POST"
+    DELETE = "DELETE"
 
 
 class RegisteredClaims(BaseModel):
