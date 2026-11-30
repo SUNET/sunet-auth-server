@@ -1294,6 +1294,92 @@ class TestSAMLSP(TestCase):
             with self.assertLogs("auth_server.saml2_mdq", level="ERROR"):
                 assert self.test_idp not in store
 
+    def test_refresh_point_not_after_the_deadline(self: Self) -> None:
+        # less time left than the minimum refresh spacing: the refresh point must still be at the deadline at the
+        # latest, so the first request after the expiry finds the reload due and can await it
+        now = utc_now()
+        old = self._local_store(str(self.datadir / "remote_metadata.xml"))[self.test_idp]
+        deadline = now + timedelta(seconds=30)
+        loader = mock.Mock(return_value=([old], {self.test_idp: now + timedelta(hours=10)}))
+        store = LazyMetadataStore()
+        with mock.patch("auth_server.saml2_mdq.utc_now", return_value=now):
+            store.add_source("src", [old], {self.test_idp: deadline}, loader)
+        refresh_at = store._sources["src"].refresh_at
+        assert refresh_at is not None
+        assert refresh_at <= deadline
+
+        async def after_expiry() -> bool:
+            with mock.patch("auth_server.saml2_mdq.utc_now", return_value=now + timedelta(seconds=31)):
+                with self.assertLogs("auth_server.saml2_mdq", level="ERROR"):
+                    assert self.test_idp not in store  # purged
+                await store.refresh_sources()  # due, and awaited because the entity expired
+                return self.test_idp in store
+
+        assert asyncio.run(after_expiry())
+        loader.assert_called_once()
+
+    def test_unchanged_near_expiry_reload_can_be_reloaded_after_expiry(self: Self) -> None:
+        # a reload that returned the same short lived document must not leave the next refresh after its expiry
+        now = utc_now()
+        old = self._local_store(str(self.datadir / "remote_metadata.xml"))[self.test_idp]
+        store = LazyMetadataStore()
+        short = {self.test_idp: now + timedelta(seconds=70)}
+        renewed = {self.test_idp: now + timedelta(hours=10)}
+        loader = mock.Mock(side_effect=[([old], short), ([old], renewed)])
+        with mock.patch("auth_server.saml2_mdq.utc_now", return_value=now):
+            store.add_source("src", [old], {self.test_idp: now + timedelta(seconds=90)}, loader)
+
+        async def run(at: datetime) -> None:
+            with mock.patch("auth_server.saml2_mdq.utc_now", return_value=at):
+                await store.refresh_sources()
+                task = store._sources["src"].task
+                if task is not None:
+                    await task
+
+        asyncio.run(run(now + timedelta(seconds=61)))  # first reload at 61 s, the document is valid until 70 s
+        assert loader.call_count == 1
+
+        async def after_expiry() -> bool:
+            with mock.patch("auth_server.saml2_mdq.utc_now", return_value=now + timedelta(seconds=100)):
+                with self.assertLogs("auth_server.saml2_mdq", level="ERROR"):
+                    assert self.test_idp not in store
+                await store.refresh_sources()
+                return self.test_idp in store
+
+        assert asyncio.run(after_expiry())
+        assert loader.call_count == 2
+
+    def test_failed_refresh_retry_not_after_the_deadline(self: Self) -> None:
+        now = utc_now()
+        old = self._local_store(str(self.datadir / "remote_metadata.xml"))[self.test_idp]
+        store = LazyMetadataStore()
+        deadline = now + timedelta(seconds=100)
+        loader = mock.Mock(side_effect=[SourceNotFound("down"), ([old], {self.test_idp: now + timedelta(hours=10)})])
+        store.add_source("src", [old], {self.test_idp: deadline}, loader)
+
+        async def run(at: datetime) -> None:
+            with mock.patch("auth_server.saml2_mdq.utc_now", return_value=at):
+                await store.refresh_sources()
+                task = store._sources["src"].task
+                if task is not None:
+                    await task
+
+        with self.assertLogs("auth_server.saml2_mdq", level="ERROR"):
+            asyncio.run(run(now + timedelta(seconds=61)))  # due at 60 s, fails
+        retry_at = store._sources["src"].refresh_at
+        assert retry_at is not None
+        assert retry_at <= deadline  # the plain retry spacing would have been 121 s
+
+        async def after_expiry() -> bool:
+            with mock.patch("auth_server.saml2_mdq.utc_now", return_value=now + timedelta(seconds=101)):
+                with self.assertLogs("auth_server.saml2_mdq", level="ERROR"):
+                    assert self.test_idp not in store
+                await store.refresh_sources()
+                return self.test_idp in store
+
+        assert asyncio.run(after_expiry())
+        assert loader.call_count == 2
+
     def test_expired_source_refresh_is_awaited(self: Self) -> None:
         now = utc_now()
         old = self._local_store(str(self.datadir / "remote_metadata.xml"))[self.test_idp]

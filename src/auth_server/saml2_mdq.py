@@ -418,8 +418,12 @@ class LazyMetadataStore(MetadataStore):
         known = [d for d in deadlines.values() if d is not None]
         if not known:
             return None
-        remaining = max(min(known) - now, timedelta(0))
-        return now + max(timedelta(seconds=METADATA_REFRESH_RETRY_SECONDS), remaining / 2)
+        earliest = min(known)
+        remaining = max(earliest - now, timedelta(0))
+        point = now + max(timedelta(seconds=METADATA_REFRESH_RETRY_SECONDS), remaining / 2)
+        # never later than the deadline itself: with less time left than the minimum the point would fall after the
+        # expiry, and the first request after it would find the entity purged but the reload "not due yet"
+        return min(point, earliest) if earliest > now else point
 
     def add_source(
         self: Self,
@@ -482,7 +486,13 @@ class LazyMetadataStore(MetadataStore):
             self._swap_source(key, entities, deadlines)
         except Exception:
             with self._lock:
-                source.refresh_at = utc_now() + timedelta(seconds=METADATA_REFRESH_RETRY_SECONDS)
+                now = utc_now()
+                retry_at = now + timedelta(seconds=METADATA_REFRESH_RETRY_SECONDS)
+                known = [d for i in source.entity_ids if (d := self._deadlines.get(i)) is not None]
+                earliest = min(known, default=None)
+                # a retry that would fall after the deadline is cut at it, so the first request after the expiry can
+                # await a reload. Once expired the normal retry spacing applies (no reload for every request).
+                source.refresh_at = min(retry_at, earliest) if earliest is not None and earliest > now else retry_at
             logger.exception(f"SAML metadata refresh of {key} failed, keeping the last good copy until it expires")
             return False
         logger.info(f"SAML metadata source {key} refreshed")
