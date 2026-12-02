@@ -523,6 +523,47 @@ class TestAuthServer(TestCase):
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "invalid_client"
 
+    def test_transaction_jws_ed25519_alg(self: Self) -> None:
+        """fully-specified Ed25519 alg (RFC 9864), as an alternative to the deprecated EdDSA"""
+        ed_jwk = jwk.JWK.generate(kid="ed25519", kty="OKP", crv="Ed25519")
+        for method, typ in ((ProofMethod.JWS, SupportedJWSType.JWS), (ProofMethod.JWSD, SupportedJWSType.JWSD)):
+            with self.subTest(method=method):
+                req = GrantRequest(
+                    client=Client(
+                        key=Key(proof=Proof(method=method), jwk=OKPJWK(**ed_jwk.export_public(as_dict=True)))
+                    ),
+                    access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+                )
+                jws_header = {
+                    "typ": typ,
+                    "alg": SupportedAlgorithms.ED25519.value,
+                    "kid": ed_jwk.key_id,
+                    "htm": SupportedHTTPMethods.POST.value,
+                    "uri": "http://testserver/transaction",
+                    "created": int(utc_now().timestamp()),
+                }
+                payload = req.model_dump_json(exclude_unset=True)
+                _jws = jws.JWS(payload=payload)
+                _jws.add_signature(key=ed_jwk, protected=json.dumps(jws_header))
+                data = _jws.serialize(compact=True)
+                if method is ProofMethod.JWS:
+                    response = self.client.post(
+                        "/transaction", content=data, headers={"Content-Type": "application/jose"}
+                    )
+                else:
+                    header, _, signature = data.split(".")
+                    payload_hash = base64url_encode(hash_with(SHA256(), payload.encode()))
+                    response = self.client.post(
+                        "/transaction",
+                        content=payload,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Detached-JWS": f"{header}.{payload_hash}.{signature}",
+                        },
+                    )
+                assert response.status_code == 200
+                assert response.json()["access_token"]["value"] is not None
+
     def test_transaction_jws_legacy_typ(self: Self) -> None:
         client_key_dict = self.client_jwk.export_public(as_dict=True)
         client_jwk = ECJWK(**client_key_dict)

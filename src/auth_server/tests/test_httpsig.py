@@ -48,6 +48,7 @@ ALGS = {
     "RS256": "rsa-v1_5-sha256",
     "PS512": "rsa-pss-sha512",
     "EdDSA": "ed25519",
+    "Ed25519": "ed25519",
 }
 
 
@@ -59,7 +60,7 @@ def generate_key(jws_alg: str, kid: str | None = "client-key") -> jwk.JWK:
         return jwk.JWK.generate(kty="EC", crv="P-384", **kwargs)
     elif jws_alg in ("RS256", "PS512"):
         return jwk.JWK.generate(kty="RSA", size=2048, **kwargs)
-    elif jws_alg == "EdDSA":
+    elif jws_alg in ("EdDSA", "Ed25519"):
         return jwk.JWK.generate(kty="OKP", crv="Ed25519", **kwargs)
     raise ValueError(jws_alg)
 
@@ -1002,7 +1003,7 @@ class TestHttpsig(TestCase):
         assert claims["auth_source"] == "interaction"
 
     def test_continue_with_other_algorithms(self: Self) -> None:
-        for jws_alg in ["ES384", "RS256", "PS512", "EdDSA"]:
+        for jws_alg in ["ES384", "RS256", "PS512", "EdDSA", "Ed25519"]:
             with self.subTest(alg=jws_alg):
                 key = generate_key(jws_alg)
                 grant = self._interaction_grant(key=key, alg=jws_alg)
