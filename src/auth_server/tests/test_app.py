@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Self
 from unittest import IsolatedAsyncioTestCase, TestCase, mock
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -58,7 +58,14 @@ from auth_server.testing import MongoTemporaryInstance
 from auth_server.tests.utils import create_cert, create_tls_fed_metadata, tls_fed_metadata_to_jws
 from auth_server.time_utils import utc_now
 from auth_server.tls_fed_auth import clear_tls_fed_metadata_cache
-from auth_server.utils import get_hash_by_name, get_interaction_hash, get_signing_key, hash_with, load_jwks
+from auth_server.utils import (
+    SUPPORTED_HASH_ALGS,
+    get_hash_by_name,
+    get_interaction_hash,
+    get_signing_key,
+    hash_with,
+    load_jwks,
+)
 
 __author__ = "lundberg"
 
@@ -2020,7 +2027,8 @@ class TestAuthServer(TestCase):
         assert query["hash"][0] == expected_hash
         assert query["interact_ref"][0] == transaction_state.interaction_reference
 
-    def test_interaction_finish_honors_hash_method(self: Self) -> None:
+    def _start_interaction(self: Self, finish: dict[str, str]) -> tuple[str, str]:
+        """start a redirect interaction, returns (transaction_id, as_nonce)"""
         self.config["auth_flows"] = json.dumps(["TestFlow"])
         self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")
         self.config["saml2_discovery_service_url"] = "https://disco.example.com/ds/"
@@ -2029,39 +2037,74 @@ class TestAuthServer(TestCase):
         grant_request = {
             "access_token": {"flags": ["bearer"]},
             "client": {"key": {"proof": "test"}},
-            "interact": {
-                "start": ["redirect"],
-                "finish": {
-                    "method": "redirect",
-                    "uri": "https://client.example.com/callback",
-                    "nonce": "abc123",
-                    "hash_method": "sha-512",
-                },
-            },
+            "interact": {"start": ["redirect"], "finish": finish},
         }
         response = self.client.post("/transaction", json=grant_request)
         assert response.status_code == 200
         interaction_response = response.json()["interact"]
-        as_nonce = interaction_response["finish"]
         transaction_id = interaction_response["redirect"].split("http://testserver/interaction/redirect/")[1]
+        return transaction_id, interaction_response["finish"]
 
-        self._fake_saml_authentication(transaction_id=transaction_id)
-        response = self._do_consent(transaction_id=transaction_id)
-        assert response.status_code == 303
-
-        query = parse_qs(urlparse(response.headers["location"]).query)
+    def _expected_interaction_hash(self: Self, transaction_id: str, as_nonce: str, hash_method: HashMethod) -> str:
         transaction_state = self._get_transaction_state_by_id(transaction_id)
         assert transaction_state.interaction_reference is not None
-        expected_hash = get_interaction_hash(
+        return get_interaction_hash(
             client_nonce="abc123",
             as_nonce=as_nonce,
             interact_ref=transaction_state.interaction_reference,
             transaction_url="http://testserver/transaction",
-            hash_method=HashMethod.SHA_512,
+            hash_method=hash_method,
         )
-        assert query["hash"][0] == expected_hash
-        # sha-512 digest is 64 bytes -> 86 base64url chars without padding
-        assert len(query["hash"][0]) == 86
+
+    def test_interaction_finish_redirect_honors_hash_method(self: Self) -> None:
+        for hash_method in HashMethod:
+            with self.subTest(hash_method=hash_method):
+                transaction_id, as_nonce = self._start_interaction(
+                    finish={
+                        "method": "redirect",
+                        "uri": "https://client.example.com/callback",
+                        "nonce": "abc123",
+                        "hash_method": hash_method.value,
+                    }
+                )
+                self._fake_saml_authentication(transaction_id=transaction_id)
+                response = self._do_consent(transaction_id=transaction_id)
+                assert response.status_code == 303
+
+                query = parse_qs(urlparse(response.headers["location"]).query)
+                expected_hash = self._expected_interaction_hash(transaction_id, as_nonce, hash_method)
+                assert query["hash"][0] == expected_hash
+                # the digest must really come from the requested algorithm
+                digest_size = SUPPORTED_HASH_ALGS[hash_method].digest_size
+                assert len(base64.urlsafe_b64decode(expected_hash + "=" * (-len(expected_hash) % 4))) == digest_size
+
+    def test_interaction_finish_push_honors_hash_method(self: Self) -> None:
+        for hash_method in HashMethod:
+            with self.subTest(hash_method=hash_method):
+                transaction_id, as_nonce = self._start_interaction(
+                    finish={
+                        "method": "push",
+                        "uri": "https://client.example.com/push",
+                        "nonce": "abc123",
+                        "hash_method": hash_method.value,
+                    }
+                )
+                self._fake_saml_authentication(transaction_id=transaction_id)
+                with patch("auth_server.routers.interaction.push_interaction_finish", new=AsyncMock()) as push:
+                    response = self._do_consent(transaction_id=transaction_id)
+                assert response.status_code == 200
+                push.assert_awaited_once()
+                assert push.await_args is not None  # please mypy
+                assert push.await_args.kwargs["interaction_hash"] == self._expected_interaction_hash(
+                    transaction_id, as_nonce, hash_method
+                )
+
+    def test_every_hash_method_is_supported(self: Self) -> None:
+        assert set(SUPPORTED_HASH_ALGS) == set(HashMethod)
+        for hash_method in HashMethod:
+            assert get_hash_by_name(hash_method.value) is SUPPORTED_HASH_ALGS[hash_method]
+        with self.assertRaises(NotImplementedError):
+            get_hash_by_name("md5")
 
     def test_transaction_discovery(self: Self) -> None:
         response = self.client.options("/transaction")

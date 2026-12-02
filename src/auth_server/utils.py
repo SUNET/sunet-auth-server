@@ -10,7 +10,18 @@ from uuid import uuid4
 
 import aiohttp
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.hashes import SHA3_256, SHA3_384, SHA3_512, SHA256, SHA512, HashAlgorithm
+from cryptography.hazmat.primitives.hashes import (
+    SHA3_224,
+    SHA3_256,
+    SHA3_384,
+    SHA3_512,
+    SHA256,
+    SHA384,
+    SHA512,
+    BLAKE2b,
+    BLAKE2s,
+    HashAlgorithm,
+)
 from jwcrypto import jwk
 
 from auth_server.config import ConfigurationError, load_config
@@ -88,15 +99,26 @@ def get_hex_uuid4(length: int = 32) -> str:
     return uuid4().hex[:length]
 
 
+# Keyed by HashMethod so that a method can not be added to the enum without an implementation.
+# Names match https://www.iana.org/assignments/named-information/named-information.xhtml#hash-alg
+SUPPORTED_HASH_ALGS: dict[HashMethod, HashAlgorithm] = {
+    HashMethod.SHA_256: SHA256(),
+    HashMethod.SHA_384: SHA384(),
+    HashMethod.SHA_512: SHA512(),
+    HashMethod.SHA3_224: SHA3_224(),
+    HashMethod.SHA3_256: SHA3_256(),
+    HashMethod.SHA3_384: SHA3_384(),
+    HashMethod.SHA3_512: SHA3_512(),
+    HashMethod.BLAKE2S_256: BLAKE2s(32),
+    HashMethod.BLAKE2B_512: BLAKE2b(64),
+}
+
+
 def get_hash_by_name(hash_name: str) -> HashAlgorithm:
-    supported_hash_algs = [SHA256(), SHA512(), SHA3_256(), SHA3_384(), SHA3_512()]
-    if hash_name in {"sha-256", "sha-512"}:
-        # IANA says sha-256, cryptography says sha256...
-        hash_name = hash_name.replace("-", "")
-    for alg in supported_hash_algs:
-        if alg.name == hash_name:
-            return alg
-    raise NotImplementedError(f"Hash algorithm {hash_name} not implemented")
+    try:
+        return SUPPORTED_HASH_ALGS[HashMethod(hash_name)]
+    except (ValueError, KeyError) as e:
+        raise NotImplementedError(f"Hash algorithm {hash_name} not implemented") from e
 
 
 def hash_with(hash_alg: HashAlgorithm, data: bytes) -> bytes:

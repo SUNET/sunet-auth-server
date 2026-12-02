@@ -196,10 +196,14 @@ class FinishInteractionMethod(StrEnum):
 class HashMethod(StrEnum):
     # Hash names has to match https://www.iana.org/assignments/named-information/named-information.xhtml#hash-alg
     SHA_256 = "sha-256"
+    SHA_384 = "sha-384"
     SHA_512 = "sha-512"
+    SHA3_224 = "sha3-224"
     SHA3_256 = "sha3-256"
     SHA3_384 = "sha3-384"
     SHA3_512 = "sha3-512"
+    BLAKE2S_256 = "blake2s-256"
+    BLAKE2B_512 = "blake2b-512"
 
 
 class FinishInteraction(GnapBaseModel):
