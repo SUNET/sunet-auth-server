@@ -11,7 +11,7 @@ from starlette.templating import Jinja2Templates
 from auth_server.config import load_config
 from auth_server.context import ContextRequest, ContextRequestRoute
 from auth_server.db.transaction_state import FlowState, TransactionState, get_transaction_state_db
-from auth_server.models.gnap import FinishInteractionMethod
+from auth_server.models.gnap import FinishInteractionMethod, HashMethod
 from auth_server.utils import get_hex_uuid4, get_interaction_hash, push_interaction_finish
 
 logger = logging.getLogger(__name__)
@@ -244,6 +244,7 @@ async def finish_interaction(
             transaction_url=str(
                 request.url_for("transaction"),
             ),
+            hash_method=transaction_state.grant_request.interact.finish.hash_method or HashMethod.SHA_256,
         )
 
         # TODO: The client instance's URI MUST be protected by HTTPS, be hosted on a

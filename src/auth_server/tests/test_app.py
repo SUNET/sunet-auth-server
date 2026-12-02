@@ -2020,6 +2020,49 @@ class TestAuthServer(TestCase):
         assert query["hash"][0] == expected_hash
         assert query["interact_ref"][0] == transaction_state.interaction_reference
 
+    def test_interaction_finish_honors_hash_method(self: Self) -> None:
+        self.config["auth_flows"] = json.dumps(["TestFlow"])
+        self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")
+        self.config["saml2_discovery_service_url"] = "https://disco.example.com/ds/"
+        self._update_app_config(config=self.config)
+
+        grant_request = {
+            "access_token": {"flags": ["bearer"]},
+            "client": {"key": {"proof": "test"}},
+            "interact": {
+                "start": ["redirect"],
+                "finish": {
+                    "method": "redirect",
+                    "uri": "https://client.example.com/callback",
+                    "nonce": "abc123",
+                    "hash_method": "sha-512",
+                },
+            },
+        }
+        response = self.client.post("/transaction", json=grant_request)
+        assert response.status_code == 200
+        interaction_response = response.json()["interact"]
+        as_nonce = interaction_response["finish"]
+        transaction_id = interaction_response["redirect"].split("http://testserver/interaction/redirect/")[1]
+
+        self._fake_saml_authentication(transaction_id=transaction_id)
+        response = self._do_consent(transaction_id=transaction_id)
+        assert response.status_code == 303
+
+        query = parse_qs(urlparse(response.headers["location"]).query)
+        transaction_state = self._get_transaction_state_by_id(transaction_id)
+        assert transaction_state.interaction_reference is not None
+        expected_hash = get_interaction_hash(
+            client_nonce="abc123",
+            as_nonce=as_nonce,
+            interact_ref=transaction_state.interaction_reference,
+            transaction_url="http://testserver/transaction",
+            hash_method=HashMethod.SHA_512,
+        )
+        assert query["hash"][0] == expected_hash
+        # sha-512 digest is 64 bytes -> 86 base64url chars without padding
+        assert len(query["hash"][0]) == 86
+
     def test_transaction_discovery(self: Self) -> None:
         response = self.client.options("/transaction")
         assert response.status_code == 200

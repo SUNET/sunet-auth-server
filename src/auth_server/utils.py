@@ -146,7 +146,7 @@ def get_interaction_hash(
     the algorithm defaults to "sha-256". The resulting byte array from
     the hash function is then encoded using URL-Safe Base64 with no padding.
 
-    https://datatracker.ietf.org/doc/html/draft-ietf-gnap-core-protocol-16#section-4.2.3
+    https://www.rfc-editor.org/rfc/rfc9635.html#section-4.2.3
     """
     hash_alg = get_hash_by_name(hash_name=hash_method.value)
     plaintext = f"{client_nonce}\n{as_nonce}\n{interact_ref}\n{transaction_url}".encode()
