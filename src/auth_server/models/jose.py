@@ -36,6 +36,7 @@ class SupportedAlgorithms(StrEnum):
     RS256 = "RS256"
     ES256 = "ES256"
     ES384 = "ES384"
+    EDDSA = "EdDSA"
 
 
 class SupportedHTTPMethods(StrEnum):

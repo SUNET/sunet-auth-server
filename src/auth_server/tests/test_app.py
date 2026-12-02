@@ -47,6 +47,7 @@ from auth_server.models.gnap import (
 )
 from auth_server.models.jose import (
     ECJWK,
+    OKPJWK,
     SupportedAlgorithms,
     SupportedHTTPMethods,
     SupportedJWSType,
@@ -416,6 +417,111 @@ class TestAuthServer(TestCase):
         # Verify token and check claims
         claims = self._get_access_token_claims(access_token=access_token, client=self.client)
         assert claims["auth_source"] == AuthSource.TEST
+
+    def test_transaction_jws_eddsa(self: Self) -> None:
+        ed_jwk = jwk.JWK.generate(kid="ed25519", kty="OKP", crv="Ed25519")
+        req = GrantRequest(
+            client=Client(
+                key=Key(proof=Proof(method=ProofMethod.JWS), jwk=OKPJWK(**ed_jwk.export_public(as_dict=True)))
+            ),
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+        )
+        jws_header = {
+            "typ": SupportedJWSType.JWS,
+            "alg": SupportedAlgorithms.EDDSA.value,
+            "kid": ed_jwk.key_id,
+            "htm": SupportedHTTPMethods.POST.value,
+            "uri": "http://testserver/transaction",
+            "created": int(utc_now().timestamp()),
+        }
+        _jws = jws.JWS(payload=req.json(exclude_unset=True))
+        _jws.add_signature(key=ed_jwk, protected=json.dumps(jws_header))
+        data = _jws.serialize(compact=True)
+
+        response = self.client.post("/transaction", content=data, headers={"Content-Type": "application/jose"})
+
+        assert response.status_code == 200
+        assert response.json()["access_token"]["value"] is not None
+
+    def test_transaction_jwsd_eddsa(self: Self) -> None:
+        ed_jwk = jwk.JWK.generate(kid="ed25519", kty="OKP", crv="Ed25519")
+        req = GrantRequest(
+            client=Client(
+                key=Key(proof=Proof(method=ProofMethod.JWSD), jwk=OKPJWK(**ed_jwk.export_public(as_dict=True)))
+            ),
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+        )
+        jws_header = {
+            "typ": SupportedJWSType.JWSD,
+            "alg": SupportedAlgorithms.EDDSA.value,
+            "kid": ed_jwk.key_id,
+            "htm": SupportedHTTPMethods.POST.value,
+            "uri": "http://testserver/transaction",
+            "created": int(utc_now().timestamp()),
+        }
+        payload = req.model_dump_json(exclude_unset=True)
+        payload_hash = base64url_encode(hash_with(SHA256(), payload.encode()))
+        _jws = jws.JWS(payload=payload)
+        _jws.add_signature(key=ed_jwk, protected=json.dumps(jws_header))
+        header, _, signature = _jws.serialize(compact=True).split(".")
+        client_header = {"Content-Type": "application/json", "Detached-JWS": f"{header}.{payload_hash}.{signature}"}
+
+        response = self.client.post("/transaction", content=payload, headers=client_header)
+
+        assert response.status_code == 200
+        assert response.json()["access_token"]["value"] is not None
+
+    def _post_forged_jws(self: Self, registered_jwk: jwk.JWK, jwk_model: ECJWK | OKPJWK, alg: str) -> httpx.Response:
+        """post a JWS whose header alg does not fit the registered key; the signature can't be valid"""
+        req = GrantRequest(
+            client=Client(key=Key(proof=Proof(method=ProofMethod.JWS), jwk=jwk_model)),
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+        )
+        jws_header = {
+            "typ": SupportedJWSType.JWS,
+            "alg": alg,
+            "kid": registered_jwk.key_id,
+            "htm": SupportedHTTPMethods.POST.value,
+            "uri": "http://testserver/transaction",
+            "created": int(utc_now().timestamp()),
+        }
+        # jwcrypto refuses to sign with a mismatching alg/key pair, so build the compact serialization by hand
+        header = base64url_encode(json.dumps(jws_header).encode())
+        payload = base64url_encode(req.model_dump_json(exclude_unset=True).encode())
+        signature = base64url_encode(bytes(64))
+        return self.client.post(
+            "/transaction",
+            content=f"{header}.{payload}.{signature}",
+            headers={"Content-Type": "application/jose"},
+        )
+
+    def test_transaction_jws_eddsa_header_with_ec_key_rejected(self: Self) -> None:
+        response = self._post_forged_jws(
+            registered_jwk=self.client_jwk,
+            jwk_model=ECJWK(**self.client_jwk.export_public(as_dict=True)),
+            alg=SupportedAlgorithms.EDDSA.value,
+        )
+        assert response.status_code == 400
+
+    def test_transaction_jws_es256_header_with_okp_key_rejected(self: Self) -> None:
+        ed_jwk = jwk.JWK.generate(kid="ed25519", kty="OKP", crv="Ed25519")
+        response = self._post_forged_jws(
+            registered_jwk=ed_jwk,
+            jwk_model=OKPJWK(**ed_jwk.export_public(as_dict=True)),
+            alg=SupportedAlgorithms.ES256.value,
+        )
+        assert response.status_code == 400
+
+    def test_transaction_jws_unloadable_key_rejected(self: Self) -> None:
+        # pydantic accepts an OKP key without crv, jwcrypto does not
+        ed_jwk = jwk.JWK.generate(kid="ed25519", kty="OKP", crv="Ed25519")
+        public = ed_jwk.export_public(as_dict=True)
+        del public["crv"]
+        response = self._post_forged_jws(
+            registered_jwk=ed_jwk, jwk_model=OKPJWK(**public), alg=SupportedAlgorithms.EDDSA.value
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_client"
 
     def test_transaction_jws_legacy_typ(self: Self) -> None:
         client_key_dict = self.client_jwk.export_public(as_dict=True)

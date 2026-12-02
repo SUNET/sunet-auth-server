@@ -1,16 +1,16 @@
 import logging
 from base64 import urlsafe_b64encode
 
-from cryptography.hazmat.primitives.hashes import SHA256, SHA384, SHA512, HashAlgorithm
+from cryptography.hazmat.primitives.hashes import SHA256
 from jwcrypto import jwk, jws
-from jwcrypto.common import base64url_decode, base64url_encode
+from jwcrypto.common import JWException, base64url_decode, base64url_encode
 from pydantic import ValidationError
 
 from auth_server.config import load_config
 from auth_server.context import ContextRequest
 from auth_server.errors import GNAPErrorException
 from auth_server.models.gnap import ErrorCode, GNAPJOSEHeader, Key
-from auth_server.models.jose import JWK, SupportedAlgorithms, SupportedJWSType, SupportedJWSTypeLegacy
+from auth_server.models.jose import JWK, SupportedJWSType, SupportedJWSTypeLegacy
 from auth_server.proof.common import get_target_uri
 from auth_server.time_utils import utc_now
 from auth_server.utils import hash_with
@@ -18,18 +18,6 @@ from auth_server.utils import hash_with
 __author__ = "lundberg"
 
 logger = logging.getLogger(__name__)
-
-
-async def choose_hash_alg(alg: SupportedAlgorithms) -> HashAlgorithm:
-    # TODO: what about EdDSA
-    if alg.name.endswith("256"):
-        return SHA256()
-    elif alg.name.endswith("384"):
-        return SHA384()
-    elif alg.name.endswith("512"):
-        return SHA512()
-    else:
-        raise NotImplementedError(f"No hash alg mapped to {alg}")
 
 
 async def verify_gnap_jws(
@@ -180,7 +168,14 @@ async def check_jwsd_proof(
 
 def verify_jws(jws_obj: jws.JWS, client_key: jwk.JWK | None = None, gnap_key: Key | None = None) -> bool:
     if gnap_key is not None and gnap_key.jwk is not None:
-        client_key = jws.JWK(**gnap_key.jwk.dict(exclude_unset=True))
+        try:
+            client_key = jws.JWK(**gnap_key.jwk.dict(exclude_unset=True))
+        except (JWException, ValueError) as e:
+            # the key passed pydantic validation but is not usable by jwcrypto, e.g. an OKP key without crv
+            logger.error(f"registered client key could not be loaded: {e}")
+            raise GNAPErrorException(
+                status_code=400, error_code=ErrorCode.INVALID_CLIENT, description="client key could not be loaded"
+            )
     if client_key is not None:
         try:
             jws_obj.verify(client_key)
