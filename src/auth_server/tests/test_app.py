@@ -2078,6 +2078,25 @@ class TestAuthServer(TestCase):
                 digest_size = SUPPORTED_HASH_ALGS[hash_method].digest_size
                 assert len(base64.urlsafe_b64decode(expected_hash + "=" * (-len(expected_hash) % 4))) == digest_size
 
+    def test_interaction_finish_redirect_keeps_existing_query(self: Self) -> None:
+        transaction_id, as_nonce = self._start_interaction(
+            finish={
+                "method": "redirect",
+                "uri": "https://client.example.com/callback?session=1#frag",
+                "nonce": "abc123",
+            }
+        )
+        self._fake_saml_authentication(transaction_id=transaction_id)
+        response = self._do_consent(transaction_id=transaction_id)
+        assert response.status_code == 303
+
+        location = urlparse(response.headers["location"])
+        assert location.fragment == "frag"
+        query = parse_qs(location.query)
+        assert query["session"] == ["1"]
+        assert query["hash"][0] == self._expected_interaction_hash(transaction_id, as_nonce, HashMethod.SHA_256)
+        assert query["interact_ref"][0] == self._get_transaction_state_by_id(transaction_id).interaction_reference
+
     def test_interaction_finish_push_honors_hash_method(self: Self) -> None:
         for hash_method in HashMethod:
             with self.subTest(hash_method=hash_method):

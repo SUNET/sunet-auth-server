@@ -3,6 +3,7 @@ __author__ = "lundberg"
 import logging
 from hmac import compare_digest
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, BackgroundTasks, Form, HTTPException
 from starlette.responses import HTMLResponse, RedirectResponse, Response
@@ -215,6 +216,13 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
     return RedirectResponse(status_code=303, url=redirect_url)
 
 
+def _add_query_params(url: str, params: dict[str, str]) -> str:
+    """Add params to url, keeping any query string and fragment the client registered"""
+    parts = urlsplit(url)
+    query = urlencode(parse_qsl(parts.query, keep_blank_values=True) + list(params.items()))
+    return urlunsplit(parts._replace(query=query))
+
+
 async def finish_interaction(
     request: ContextRequest,
     transaction_state: TransactionState,
@@ -254,9 +262,9 @@ async def finish_interaction(
 
         # redirect method
         if transaction_state.grant_request.interact.finish.method is FinishInteractionMethod.REDIRECT:
-            redirect_url = (
-                f"{transaction_state.grant_request.interact.finish.uri}?"
-                f"hash={interaction_hash}&interact_ref={interact_ref}"
+            redirect_url = _add_query_params(
+                url=transaction_state.grant_request.interact.finish.uri,
+                params={"hash": interaction_hash, "interact_ref": interact_ref},
             )
             return RedirectResponse(redirect_url, status_code=303)
         # push method
