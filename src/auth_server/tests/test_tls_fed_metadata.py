@@ -81,9 +81,8 @@ class TestTLSMetadata(IsolatedAsyncioTestCase):
         metadata = await self._load_metadata()
         assert metadata is not None  # please mypy
         issuer_metadata = metadata
-        assert issuer_metadata.renew_at.replace(microsecond=0) == (self.about_now + self.cache_ttl).replace(
-            microsecond=0
-        )
+        # renew_at is calculated when the metadata is loaded, not at setUp, so allow for the time in between
+        assert timedelta(0) <= issuer_metadata.renew_at - (self.about_now + self.cache_ttl) < timedelta(seconds=10)
         assert len(issuer_metadata.entities) == 1
         for entity in issuer_metadata.entities.values():
             assert isinstance(entity, MetadataEntity) is True
@@ -98,9 +97,8 @@ class TestTLSMetadata(IsolatedAsyncioTestCase):
         metadata = await self._load_metadata(rfc9932=True)
         assert metadata is not None  # please mypy
         issuer_metadata = metadata
-        assert issuer_metadata.renew_at.replace(microsecond=0) == (self.about_now + self.cache_ttl).replace(
-            microsecond=0
-        )
+        # renew_at is calculated when the metadata is loaded, not at setUp, so allow for the time in between
+        assert timedelta(0) <= issuer_metadata.renew_at - (self.about_now + self.cache_ttl) < timedelta(seconds=10)
         assert len(issuer_metadata.entities) == 1
         for entity in issuer_metadata.entities.values():
             assert isinstance(entity, MetadataEntity) is True
