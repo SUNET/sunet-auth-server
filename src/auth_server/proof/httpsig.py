@@ -69,6 +69,7 @@ JWS_ALG_TO_HTTPSIG_ALG = {
     "RS256": "rsa-v1_5-sha256",
     "PS512": "rsa-pss-sha512",
     "EdDSA": "ed25519",
+    "Ed25519": "ed25519",
 }
 
 
