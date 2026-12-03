@@ -7,6 +7,7 @@ from typing import Any, Self
 
 from fastapi import HTTPException
 from jwcrypto import jwt
+from jwcrypto.common import JWException
 from jwcrypto.jwk import JWK
 
 from auth_server.cert_utils import (
@@ -19,6 +20,7 @@ from auth_server.cert_utils import (
     get_subject_o,
     is_cert_revoked,
     load_pem_from_str,
+    rfc8705_fingerprint,
 )
 from auth_server.config import AuthServerConfig
 from auth_server.context import ContextRequest
@@ -36,7 +38,15 @@ from auth_server.db.transaction_state import (
 )
 from auth_server.errors import GNAPErrorException
 from auth_server.mdq import mdq_data_to_keys, xml_mdq_get
-from auth_server.models.claims import CAClaims, Claims, ConfigClaims, MDQClaims, SAMLAssertionClaims, TLSFEDClaims
+from auth_server.models.claims import (
+    CAClaims,
+    Claims,
+    ConfigClaims,
+    Confirmation,
+    MDQClaims,
+    SAMLAssertionClaims,
+    TLSFEDClaims,
+)
 from auth_server.models.gnap import (
     AccessTokenFlags,
     AccessTokenResponse,
@@ -51,6 +61,7 @@ from auth_server.models.gnap import (
     InteractionRequest,
     InteractionResponse,
     Key,
+    Proof,
     ProofMethod,
     StartInteractionMethod,
     SubjectAssertion,
@@ -59,6 +70,7 @@ from auth_server.models.gnap import (
     TokenManagementInfo,
     UserCodeURI,
 )
+from auth_server.models.jose import KeyType
 from auth_server.proof.common import lookup_client_key_from_config
 from auth_server.proof.httpsig import check_httpsig_proof
 from auth_server.proof.jws import check_jws_proof, check_jwsd_proof
@@ -72,6 +84,9 @@ TransactionStateSubtype = TestState | InteractionState | ConfigState | MetadataS
 __author__ = "lundberg"
 
 logger = logging.getLogger(__name__)
+
+# JWK members copied into the cnf claim of key-bound access tokens
+BOUND_JWK_MEMBERS = frozenset({"kty", "crv", "x", "y", "n", "e"})
 
 SUPPORTED_START_METHODS = [
     StartInteractionMethod.REDIRECT,
@@ -326,13 +341,20 @@ class CommonFlow(BaseAuthFlow):
                 raise NextFlowException(status_code=400, detail="multiple access token requests not supported")
             self.state.grant_request.access_token = self.state.grant_request.access_token[0]
         flags = self.state.grant_request.access_token.flags or []
-        if AccessTokenFlags.BEARER not in flags:
-            # we only issue bearer tokens, and a bearer token MUST NOT be issued unless requested (RFC 9635 3.2.1)
+        # a bearer token MUST NOT be issued unless requested (RFC 9635 3.2.1), without the flag the token is key-bound
+        self.state.access_token_bound = AccessTokenFlags.BEARER not in flags
+        if not self.state.access_token_bound and not self.config.allow_bearer_tokens:
             raise GNAPErrorException(
                 status_code=400,
-                error_code=ErrorCode.INVALID_REQUEST,
-                description="key-bound access tokens are not supported, request the bearer flag",
+                error_code=ErrorCode.INVALID_FLAG,
+                description="bearer access tokens are not allowed, omit the bearer flag to get a key-bound token",
             )
+        if self.state.access_token_bound:
+            # fail before any user interaction, the key is checked again when the token is created as the final key
+            # is not always known until the proof has been validated
+            client = self.state.grant_request.client
+            if isinstance(client, Client) and isinstance(client.key, Key):
+                self._check_key_bindable(client.key, early=True)
         # TODO: How do we want to validate the access request?
         if self.state.grant_request.access_token.access:
             self.state.requested_access = self.state.grant_request.access_token.access
@@ -450,6 +472,55 @@ class CommonFlow(BaseAuthFlow):
                 )
         return None
 
+    @staticmethod
+    def _check_key_bindable(key: Key, early: bool = False) -> None:
+        """
+        Check that an access token can be bound to the key.
+
+        With early set only what is known from the request is checked, the key of the flows that look the key up
+        is not known until the proof has been validated.
+        """
+        if key.proof.method not in (ProofMethod.MTLS, ProofMethod.HTTPSIG, ProofMethod.JWS, ProofMethod.JWSD):
+            raise StopTransactionException(
+                status_code=400, detail="the proof method of the client key can not be used for key-bound access tokens"
+            )
+        if key.jwk is not None and key.jwk.kty is KeyType.OCT:
+            raise StopTransactionException(
+                status_code=400, detail="symmetric keys can not be used for key-bound access tokens"
+            )
+        if not early and key.proof.method is not ProofMethod.MTLS and key.jwk is None:
+            raise StopTransactionException(status_code=400, detail="no key to bind the access token to")
+
+    def _build_confirmation(self: Self) -> tuple[Confirmation, Proof]:
+        """Build the cnf claim (RFC 7800) for the key the client instance proved possession of."""
+        client = self.state.grant_request.client
+        key = client.key if isinstance(client, Client) else None
+        if not isinstance(key, Key):
+            raise StopTransactionException(status_code=400, detail="no client key to bind the access token to")
+        self._check_key_bindable(key)
+
+        if key.proof.method is ProofMethod.MTLS:
+            cert_pem = self.request.context.client_cert
+            if not cert_pem:
+                raise StopTransactionException(status_code=400, detail="no certificate to bind the access token to")
+            try:
+                thumbprint = rfc8705_fingerprint(load_pem_from_str(cert_pem))
+            except ValueError:
+                raise StopTransactionException(status_code=400, detail="could not load certificate to bind to")
+            return Confirmation(x5t_S256=thumbprint), key.proof
+
+        if key.jwk is not None:
+            try:
+                public_jwk = JWK(**key.jwk.model_dump(exclude_none=True, by_alias=True)).export_public(as_dict=True)
+            except (JWException, ValueError, TypeError) as e:
+                logger.error(f"could not export public key: {e}")
+                raise StopTransactionException(status_code=400, detail="could not use key for key-bound access token")
+            # Only key material goes into the signed token. Other public members (kid, alg, x5u, x5c, ...) are
+            # client controlled and unvalidated, so they must not be echoed into an AS-signed claim.
+            return Confirmation(jwk={k: v for k, v in public_jwk.items() if k in BOUND_JWK_MEMBERS}), key.proof
+
+        raise StopTransactionException(status_code=400, detail="no key to bind the access token to")
+
     async def create_auth_token(self: Self) -> GrantResponse | None:
         if not self.state.proof_ok:
             logger.error("could not validate proof of key possession, running next flow")
@@ -457,6 +528,19 @@ class CommonFlow(BaseAuthFlow):
 
         # Create claims
         claims = await self.create_claims()
+        claims.jti = get_hex_uuid4()
+        if self.state.access_token_bound:
+            # added here as the flows rebuild the claims in create_claims, and as the key is not final until the
+            # proof has been validated for the flows with multiple keys in metadata
+            claims.cnf, proof = self._build_confirmation()
+            claims.gnap_proof = {"method": proof.method.value}
+            # alg and content-digest-alg are only validated for httpsig, for other methods they are unchecked
+            # client input and must not be put in a signed token
+            if proof.method == ProofMethod.HTTPSIG:
+                if proof.alg is not None:
+                    claims.gnap_proof["alg"] = proof.alg
+                if proof.content_digest_alg is not None:
+                    claims.gnap_proof["content-digest-alg"] = proof.content_digest_alg.lower()
 
         # Create access token
         token = jwt.JWT(header={"alg": "ES256", "kid": self.config.signing_key_id}, claims=claims.to_rfc7519())
@@ -465,7 +549,7 @@ class CommonFlow(BaseAuthFlow):
         if claims.exp:
             expires_in = int(claims.exp.total_seconds())
         self.state.grant_response.access_token = AccessTokenResponse(
-            flags=[AccessTokenFlags.BEARER],
+            flags=None if self.state.access_token_bound else [AccessTokenFlags.BEARER],
             access=self.state.requested_access,
             value=token.serialize(),
             expires_in=expires_in,

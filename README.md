@@ -86,6 +86,7 @@ The server is configured using environment variables or a YAML configuration fil
 | `AUTH_TOKEN_ISSUER` | JWT token issuer identifier (required) | - |
 | `AUTH_TOKEN_AUDIENCE` | JWT token audience | None |
 | `AUTH_TOKEN_EXPIRES_IN` | Token expiration time | 10 hours |
+| `ALLOW_BEARER_TOKENS` | Allow clients to request bearer access tokens. When `false` a request with the `bearer` flag is refused with `invalid_flag`, see [Key-bound access tokens](#key-bound-access-tokens) | `true` |
 | `MONGO_URI` | MongoDB connection string | None |
 | `MONGO_SERVER_SELECTION_TIMEOUT` | Server selection timeout of the SAML Mongo client | 2 seconds |
 | `MONGO_CONNECT_TIMEOUT` | Connect timeout of the SAML Mongo client | 2 seconds |
@@ -482,7 +483,9 @@ curl -X POST http://localhost:8080/transaction \
 ```
 
 The response contains a signed access token right away, with `auth_source: test` and `source: test mode` in
-the claims. The `bearer` flag is still required — see [Known Limitations](#known-limitations).
+the claims. Without the `bearer` flag the token is key-bound, but TestFlow has no key material for the `test` proof, so
+such a request is rejected with `invalid_request`. Add the `bearer` flag, or use a real proof method (see
+[Key-bound access tokens](#key-bound-access-tokens)).
 
 TestFlow also accepts the real proof methods (`mtls`, `jws`, `jwsd`): if `proof` is anything but `test`, the
 proof is verified as usual, only the client key is not looked up in any trust source. This is how the test
@@ -556,12 +559,46 @@ src/auth_server/
 └── tests/              # Test suite
 ```
 
+## Key-bound access tokens
+
+A grant request without the `bearer` access token flag gets a key-bound access token (RFC 9635 3.2.1). The access
+token in the response has no `bearer` flag and no `key` (it is bound to the key of the grant request). Requests with
+the `bearer` flag get a bearer token as before. The `durable` flag is not echoed. Set `allow_bearer_tokens` to
+`false` to refuse bearer tokens with `invalid_flag`. Access token rotation is not supported.
+
+The binding is in the JWT, so resource servers validate it offline:
+
+- `cnf` (RFC 7800): `{"jwk": <public JWK>}` for `httpsig`, `jws` and `jwsd`, `{"x5t#S256": <thumbprint>}` for `mtls`.
+  Only the public part of a key is ever put in the token, the thumbprint is calculated from the client certificate
+  (RFC 8705), never copied from the request. Symmetric keys and the `test` proof can not be bound (`invalid_request`).
+- `gnap_proof`: the proof method and its parameters, e.g. `{"method": "httpsig", "alg": "ecdsa-p256-sha256"}`.
+
+The resource server has to check proof of possession according to `gnap_proof.method`.
+A resource server that requires key binding must reject access tokens that carry no `cnf` and `gnap_proof` claims,
+otherwise a bound token is usable as a plain bearer token:
+
+| Method | Check |
+| ------ | ----- |
+| `httpsig` | signature covers `@method`, `@target-uri` and `authorization`, verified with `cnf.jwk` |
+| `jws` / `jwsd` | `ath` header is `b64url(SHA256(access token))`, signature verified with `cnf.jwk` |
+| `mtls` | RFC 8705 SHA-256 thumbprint of the client certificate equals `cnf["x5t#S256"]` |
+
+### mTLS trust boundary
+
+The auth server is meant to run behind a proxy that terminates TLS and forwards the client certificate in the
+`Client-Cert` request header. For `mtls` the `cnf["x5t#S256"]` thumbprint is computed from that header, so the
+binding is only as trustworthy as the proxy that sets it.
+
+- The proxy **must** strip any client-supplied `Client-Cert` header and set it only from the verified TLS session.
+- Do not expose the auth server directly, and do not let any other path reach it without that header handling.
+- A resource server enforcing the `mtls` binding must compare `cnf["x5t#S256"]` with the certificate from its own TLS
+  handshake. If the resource server also reads the certificate from a forwarded header, the same stripping rules apply.
+
 ## Known Limitations
 
 The following GNAP features are not yet implemented:
 
 - **HTTPSIG** key rotation (`gnap-rotate` signatures) and HMAC algorithms (asymmetric keys only)
-- **Key-bound** access tokens — grant requests must include the `bearer` access token flag; requests without it are rejected with `invalid_request`
 - **Multiple access token requests** (array of token requests in a single grant)
 - **Client/user by reference**
 - Access token **rotation** (`POST /token/{ref}` returns `invalid_rotation`)

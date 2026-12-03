@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import re
@@ -28,8 +29,10 @@ from auth_server.cert_utils import (
     wrong_rfc8705_fingerprint,
 )
 from auth_server.config import ClientKey, load_config
-from auth_server.db.transaction_state import AuthSource, FlowState, TransactionState
+from auth_server.db.transaction_state import AuthSource, FlowState, TestState, TransactionState
+from auth_server.flows import StopTransactionException, TestFlow
 from auth_server.middleware import JOSEPreparer
+from auth_server.models.claims import Claims, Confirmation
 from auth_server.models.gnap import (
     AccessTokenFlags,
     AccessTokenRequest,
@@ -52,6 +55,7 @@ from auth_server.models.jose import (
     SupportedHTTPMethods,
     SupportedJWSType,
     SupportedJWSTypeLegacy,
+    SymmetricJWK,
 )
 from auth_server.models.status import Status
 from auth_server.saml2 import AuthnInfo, NameID, SAMLAttributes, SessionInfo, clear_saml2_sp
@@ -92,6 +96,11 @@ class MockResponse:
 
     async def text(self: Self) -> str:
         return self._content.decode("utf-8")
+
+
+def _key_material(key: jwk.JWK) -> dict[str, Any]:
+    """The only JWK members that may end up in the cnf claim"""
+    return {k: v for k, v in key.export_public(as_dict=True).items() if k in {"kty", "crv", "x", "y", "n", "e"}}
 
 
 class TestAuthServer(TestCase):
@@ -278,8 +287,35 @@ class TestAuthServer(TestCase):
         assert claims["auth_source"] == AuthSource.TEST
         assert claims["aud"] == "some_audience"
 
-    def test_transaction_without_bearer_flag_denied(self: Self) -> None:
-        # we can not issue key-bound tokens, so a request without the bearer flag must be denied
+    def _post_jws_grant(
+        self: Self, req: GrantRequest, signing_key: jwk.JWK | None = None, alg: str = "ES256"
+    ) -> httpx.Response:
+        signing_key = signing_key or self.client_jwk
+        jws_header = {
+            "typ": SupportedJWSType.JWS,
+            "alg": alg,
+            "kid": signing_key.key_id,
+            "htm": SupportedHTTPMethods.POST.value,
+            "uri": "http://testserver/transaction",
+            "created": int(utc_now().timestamp()),
+        }
+        _jws = jws.JWS(payload=req.json(exclude_unset=True))
+        _jws.add_signature(key=signing_key, protected=json.dumps(jws_header))
+        return self.client.post(
+            "/transaction", content=_jws.serialize(compact=True), headers={"Content-Type": "application/jose"}
+        )
+
+    def _assert_bound_token(self: Self, access_token: dict[str, Any]) -> dict[str, Any]:
+        # a key-bound token has no bearer flag and no key, the binding is in the token itself
+        assert "flags" not in access_token
+        assert "key" not in access_token
+        assert "durable" not in json.dumps(access_token)
+        claims = self._get_access_token_claims(access_token=access_token, client=self.client)
+        assert claims["jti"]
+        return claims
+
+    def test_transaction_without_bearer_flag_test_proof_denied(self: Self) -> None:
+        # the test proof has no key material to bind a token to
         req = GrantRequest(
             client=Client(key=Key(proof=Proof(method=ProofMethod.TEST))),
             access_token=[AccessTokenRequest()],
@@ -287,6 +323,337 @@ class TestAuthServer(TestCase):
         response = self.client.post("/transaction", json=req.dict(exclude_none=True))
         assert response.status_code == 400
         assert response.json()["error"]["code"] == "invalid_request"
+
+    def test_transaction_bearer_has_no_cnf(self: Self) -> None:
+        req = GrantRequest(
+            client=Client(key=Key(proof=Proof(method=ProofMethod.TEST))),
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+        )
+        response = self.client.post("/transaction", json=req.dict(exclude_none=True))
+        assert response.status_code == 200
+        access_token = response.json()["access_token"]
+        assert access_token["flags"] == ["bearer"]
+        claims = self._get_access_token_claims(access_token=access_token, client=self.client)
+        assert "cnf" not in claims
+        assert "gnap_proof" not in claims
+
+    def test_transaction_bearer_not_allowed(self: Self) -> None:
+        self.config["allow_bearer_tokens"] = "false"
+        self._update_app_config(config=self.config)
+        req = GrantRequest(
+            client=Client(key=Key(proof=Proof(method=ProofMethod.TEST))),
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+        )
+        response = self.client.post("/transaction", json=req.dict(exclude_none=True))
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_flag"
+
+    def test_transaction_jws_bound_token_cnf_only_key_material(self: Self) -> None:
+        # client controlled public members must not be echoed into the signed token
+        public = self.client_jwk.export_public(as_dict=True)
+        public.update({"alg": "ES256", "x5u": "http://169.254.169.254/", "x5c": "A" * 100})
+        req = GrantRequest(
+            client=Client(key=Key(proof=Proof(method=ProofMethod.JWS), jwk=ECJWK(**public))),
+            access_token=[AccessTokenRequest()],
+        )
+        response = self._post_jws_grant(req)
+        assert response.status_code == 200, response.text
+        claims = self._assert_bound_token(response.json()["access_token"])
+        assert set(claims["cnf"]["jwk"]) == {"kty", "crv", "x", "y"}
+
+    def test_transaction_jws_bound_token_gnap_proof_ignores_alg(self: Self) -> None:
+        # alg and content-digest-alg are only meaningful (and validated) for httpsig
+        req = GrantRequest(
+            client=Client(
+                key=Key(
+                    proof=Proof(method=ProofMethod.JWS, alg="HS256", content_digest_alg="md5"),
+                    jwk=ECJWK(**self.client_jwk.export_public(as_dict=True)),
+                )
+            ),
+            access_token=[AccessTokenRequest()],
+        )
+        response = self._post_jws_grant(req)
+        assert response.status_code == 200, response.text
+        claims = self._assert_bound_token(response.json()["access_token"])
+        assert claims["gnap_proof"] == {"method": "jws"}
+
+    def test_transaction_jws_bound_token(self: Self) -> None:
+        # the client sends its private key, only the public part may end up in the token
+        private_jwk = ECJWK(**self.client_jwk.export(as_dict=True))
+        assert private_jwk.d is not None
+        req = GrantRequest(
+            client=Client(key=Key(proof=Proof(method=ProofMethod.JWS), jwk=private_jwk)),
+            access_token=[AccessTokenRequest()],
+        )
+        response = self._post_jws_grant(req)
+        assert response.status_code == 200, response.text
+        claims = self._assert_bound_token(response.json()["access_token"])
+        assert claims["cnf"] == {"jwk": _key_material(self.client_jwk)}
+        assert "d" not in claims["cnf"]["jwk"]
+        assert claims["gnap_proof"] == {"method": "jws"}
+        assert claims["auth_source"] == AuthSource.TEST
+
+    def test_transaction_jwsd_bound_token(self: Self) -> None:
+        req = GrantRequest(
+            client=Client(
+                key=Key(proof=Proof(method=ProofMethod.JWSD), jwk=ECJWK(**self.client_jwk.export_public(as_dict=True)))
+            ),
+            access_token=[AccessTokenRequest()],
+        )
+        jws_header = {
+            "typ": SupportedJWSType.JWSD,
+            "alg": SupportedAlgorithms.ES256.value,
+            "kid": self.client_jwk.key_id,
+            "htm": SupportedHTTPMethods.POST.value,
+            "uri": "http://testserver/transaction",
+            "created": int(utc_now().timestamp()),
+        }
+        payload = req.model_dump_json(exclude_unset=True)
+        payload_hash = base64url_encode(hash_with(SHA256(), payload.encode()))
+        _jws = jws.JWS(payload=payload)
+        _jws.add_signature(key=self.client_jwk, protected=json.dumps(jws_header))
+        header, _, signature = _jws.serialize(compact=True).split(".")
+        client_header = {"Content-Type": "application/json", "Detached-JWS": f"{header}.{payload_hash}.{signature}"}
+        response = self.client.post("/transaction", content=payload, headers=client_header)
+        assert response.status_code == 200, response.text
+        claims = self._assert_bound_token(response.json()["access_token"])
+        assert claims["cnf"] == {"jwk": _key_material(self.client_jwk)}
+        assert claims["gnap_proof"] == {"method": "jwsd"}
+
+    def test_transaction_mtls_bound_token(self: Self) -> None:
+        # a client supplied cert#S256 is never copied, the thumbprint is calculated from the certificate
+        for key in [
+            Key(proof=Proof(method=ProofMethod.MTLS), cert=self.client_cert_str),
+            Key(proof=Proof(method=ProofMethod.MTLS), cert_S256=wrong_rfc8705_fingerprint(self.client_cert)),
+        ]:
+            req = GrantRequest(client=Client(key=key), access_token=[AccessTokenRequest()])
+            response = self.client.post(
+                "/transaction", json=req.dict(exclude_none=True), headers={"Client-Cert": self.client_cert_str}
+            )
+            assert response.status_code == 200, response.text
+            claims = self._assert_bound_token(response.json()["access_token"])
+            assert claims["cnf"] == {"x5t#S256": rfc8705_fingerprint(self.client_cert)}
+            assert claims["gnap_proof"] == {"method": "mtls"}
+
+    def test_config_flow_bound_token(self: Self) -> None:
+        self.config["auth_flows"] = json.dumps(["TestFlow", "ConfigFlow"])
+        client_key = ClientKey(
+            proof=Proof(method=ProofMethod.MTLS), cert=self.client_cert_str, claims={"test_claim": "test_claim_value"}
+        )
+        self.config["client_keys"] = json.dumps({"test_key_ref": client_key.dict(exclude_unset=True)})
+        self._update_app_config(config=self.config)
+
+        req = GrantRequest(client=Client(key="test_key_ref"), access_token=[AccessTokenRequest()])
+        response = self.client.post(
+            "/transaction", json=req.dict(exclude_none=True), headers={"Client-Cert": self.client_cert_str}
+        )
+        assert response.status_code == 200, response.text
+        claims = self._assert_bound_token(response.json()["access_token"])
+        # the claims are rebuilt by the flow, the binding must survive that
+        assert claims["auth_source"] == AuthSource.CONFIG
+        assert claims["test_claim"] == "test_claim_value"
+        assert claims["cnf"] == {"x5t#S256": rfc8705_fingerprint(self.client_cert)}
+        assert claims["gnap_proof"] == {"method": "mtls"}
+
+    def test_symmetric_key_not_bound(self: Self) -> None:
+        # the jws proof does not accept symmetric keys, but the binding must refuse them on its own as well
+        oct_key = jwk.JWK.generate(kty="oct", size=256, kid="oct-key")
+        key = Key(proof=Proof(method=ProofMethod.JWS), jwk=SymmetricJWK(**oct_key.export(as_dict=True)))
+        state = TestState(
+            grant_request=GrantRequest(client=Client(key=key), access_token=[AccessTokenRequest()]),
+            flow_name="TestFlow",
+        )
+        flow = TestFlow(
+            request=mock.MagicMock(), config=load_config(), signing_key=self.client_jwk, state=state.to_dict()
+        )
+        with self.assertRaises(StopTransactionException) as cm:
+            flow._build_confirmation()
+        assert cm.exception.status_code == 400
+
+    def test_symmetric_key_bound_token_rejected(self: Self) -> None:
+        # rejected when the access token request is handled, before any proof is checked
+        oct_key = jwk.JWK.generate(kty="oct", size=256, kid="oct-key")
+        req = GrantRequest(
+            client=Client(
+                key=Key(proof=Proof(method=ProofMethod.JWS), jwk=SymmetricJWK(**oct_key.export(as_dict=True)))
+            ),
+            access_token=[AccessTokenRequest()],
+        )
+        response = self.client.post("/transaction", json=req.model_dump(exclude_none=True))
+        assert response.status_code == 400, response.text
+        assert "access_token" not in response.json()
+
+    def _mtls_flow(self: Self, client_cert: str | None) -> TestFlow:
+        key = Key(proof=Proof(method=ProofMethod.MTLS), cert=self.client_cert_str)
+        state = TestState(
+            grant_request=GrantRequest(client=Client(key=key), access_token=[AccessTokenRequest()]),
+            flow_name="TestFlow",
+        )
+        request = mock.MagicMock()
+        request.context.client_cert = client_cert
+        return TestFlow(request=request, config=load_config(), signing_key=self.client_jwk, state=state.to_dict())
+
+    def test_mtls_no_certificate_to_bind(self: Self) -> None:
+        with self.assertRaises(StopTransactionException) as cm:
+            self._mtls_flow(client_cert=None)._build_confirmation()
+        assert cm.exception.status_code == 400
+        assert cm.exception.detail == "no certificate to bind the access token to"
+
+    def test_mtls_unloadable_certificate_to_bind(self: Self) -> None:
+        with self.assertRaises(StopTransactionException) as cm:
+            self._mtls_flow(client_cert="not a certificate")._build_confirmation()
+        assert cm.exception.status_code == 400
+        assert cm.exception.detail == "could not load certificate to bind to"
+
+    def test_mtls_build_confirmation(self: Self) -> None:
+        confirmation, proof = self._mtls_flow(client_cert=self.client_cert_str)._build_confirmation()
+        assert confirmation.x5t_S256 == rfc8705_fingerprint(self.client_cert)
+        assert proof.method is ProofMethod.MTLS
+
+    def test_unbindable_key_rejected_early(self: Self) -> None:
+        # a request that can never be bound is rejected when the access token is handled, not after interaction
+        key = Key(proof=Proof(method=ProofMethod.TEST))
+        state = TestState(
+            grant_request=GrantRequest(client=Client(key=key), access_token=[AccessTokenRequest()]),
+            flow_name="TestFlow",
+        )
+        flow = TestFlow(
+            request=mock.MagicMock(), config=load_config(), signing_key=self.client_jwk, state=state.to_dict()
+        )
+        with self.assertRaises(StopTransactionException) as cm:
+            asyncio.run(flow.handle_access_token())
+        assert cm.exception.status_code == 400
+
+    def test_interaction_flow_bound_token(self: Self) -> None:
+        continue_response, jws_header, client_header = self._jws_interaction_grant(bearer=False)
+        transaction_id = self.transaction_states.find_one(
+            {"continue_access_token": continue_response["access_token"]["value"]}
+        )[  # type: ignore[index]
+            "transaction_id"
+        ]
+        self._fake_saml_authentication(transaction_id=transaction_id)
+        response = self._do_consent(transaction_id=transaction_id)
+        assert response.status_code == 200
+
+        jws_header = {**jws_header, "uri": continue_response["uri"], "created": int(utc_now().timestamp())}
+        access_token_hash = hash_with(SHA256(), continue_response["access_token"]["value"].encode())
+        jws_header["ath"] = base64.urlsafe_b64encode(access_token_hash).decode("ascii").rstrip("=")
+        _jws = jws.JWS(payload="{}")
+        _jws.add_signature(key=self.client_jwk, protected=json.dumps(jws_header))
+        headers = {**client_header, "Authorization": f"GNAP {continue_response['access_token']['value']}"}
+        response = self.client.post(continue_response["uri"], content=_jws.serialize(compact=True), headers=headers)
+        assert response.status_code == 200, response.text
+        claims = self._assert_bound_token(response.json()["access_token"])
+        assert claims["auth_source"] == AuthSource.INTERACTION
+        assert claims["saml_eppn"] == "test@example.com"
+        assert claims["cnf"] == {"jwk": _key_material(self.client_jwk)}
+        assert claims["gnap_proof"] == {"method": "jws"}
+        assert self._get_transaction_state_by_id(transaction_id).access_token_bound is True
+
+    def _bound_jws_token_management(self: Self) -> dict[str, Any]:
+        req = GrantRequest(
+            client=Client(
+                key=Key(proof=Proof(method=ProofMethod.JWS), jwk=ECJWK(**self.client_jwk.export_public(as_dict=True)))
+            ),
+            access_token=[AccessTokenRequest()],
+        )
+        response = self._post_jws_grant(req)
+        assert response.status_code == 200, response.text
+        return response.json()["access_token"]["manage"]
+
+    def _jws_delete_token(
+        self: Self, manage: dict[str, Any], key: jwk.JWK, header: dict[str, Any] | None = None
+    ) -> httpx.Response:
+        mgmt_token = manage["access_token"]["value"]
+        jws_header = {
+            "typ": SupportedJWSType.JWS,
+            "alg": SupportedAlgorithms.ES256.value,
+            "kid": self.client_jwk.key_id,
+            "htm": SupportedHTTPMethods.DELETE.value,
+            "uri": manage["uri"],
+            "created": int(utc_now().timestamp()),
+            "ath": base64.urlsafe_b64encode(hash_with(SHA256(), mgmt_token.encode())).decode("ascii").rstrip("="),
+        }
+        _jws = jws.JWS(payload=b"")
+        _jws.add_signature(key=key, protected=json.dumps(jws_header))
+        return self.client.request(
+            "DELETE",
+            manage["uri"],
+            content=_jws.serialize(compact=True),
+            headers={"Content-Type": "application/jose", "Authorization": f"GNAP {mgmt_token}"},
+        )
+
+    def test_bound_token_revoke_jws(self: Self) -> None:
+        manage = self._bound_jws_token_management()
+        # signed by another key
+        other_key = jwk.JWK.generate(kid=self.client_jwk.key_id, kty="EC", crv="P-256")
+        response = self._jws_delete_token(manage, key=other_key)
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_client"
+        response = self._jws_delete_token(manage, key=self.client_jwk)
+        assert response.status_code == 204, response.text
+
+    def test_bound_token_revoke_jwsd(self: Self) -> None:
+        req = GrantRequest(
+            client=Client(
+                key=Key(proof=Proof(method=ProofMethod.JWSD), jwk=ECJWK(**self.client_jwk.export_public(as_dict=True)))
+            ),
+            access_token=[AccessTokenRequest()],
+        )
+        jws_header = {
+            "typ": SupportedJWSType.JWSD,
+            "alg": SupportedAlgorithms.ES256.value,
+            "kid": self.client_jwk.key_id,
+            "htm": SupportedHTTPMethods.POST.value,
+            "uri": "http://testserver/transaction",
+            "created": int(utc_now().timestamp()),
+        }
+        payload = req.model_dump_json(exclude_unset=True)
+        _jws = jws.JWS(payload=payload)
+        _jws.add_signature(key=self.client_jwk, protected=json.dumps(jws_header))
+        header, _, signature = _jws.serialize(compact=True).split(".")
+        payload_hash = base64url_encode(hash_with(SHA256(), payload.encode()))
+        response = self.client.post(
+            "/transaction",
+            content=payload,
+            headers={"Content-Type": "application/json", "Detached-JWS": f"{header}.{payload_hash}.{signature}"},
+        )
+        assert response.status_code == 200, response.text
+        manage = response.json()["access_token"]["manage"]
+        mgmt_token = manage["access_token"]["value"]
+
+        def delete(key: jwk.JWK) -> httpx.Response:
+            delete_header = {
+                **jws_header,
+                "htm": SupportedHTTPMethods.DELETE.value,
+                "uri": manage["uri"],
+                "created": int(utc_now().timestamp()),
+                "ath": base64.urlsafe_b64encode(hash_with(SHA256(), mgmt_token.encode())).decode("ascii").rstrip("="),
+            }
+            # no body, the payload of a detached JWS is empty
+            delete_jws = jws.JWS(payload=b"")
+            delete_jws.add_signature(key=key, protected=json.dumps(delete_header))
+            h, _, s = delete_jws.serialize(compact=True).split(".")
+            empty_hash = base64url_encode(hash_with(SHA256(), b""))
+            return self.client.request(
+                "DELETE",
+                manage["uri"],
+                headers={"Detached-JWS": f"{h}.{empty_hash}.{s}", "Authorization": f"GNAP {mgmt_token}"},
+            )
+
+        assert delete(jwk.JWK.generate(kid=self.client_jwk.key_id, kty="EC", crv="P-256")).status_code == 400
+        response = delete(self.client_jwk)
+        assert response.status_code == 204, response.text
+
+    def test_claims_confirmation_serialization(self: Self) -> None:
+        claims = Claims(
+            auth_source="test",
+            cnf=Confirmation(x5t_S256="abc"),
+            gnap_proof={"method": "httpsig", "content-digest-alg": "sha-256"},
+        )
+        d = claims.to_rfc7519()
+        assert d["cnf"] == {"x5t#S256": "abc"}
+        assert d["gnap_proof"] == {"method": "httpsig", "content-digest-alg": "sha-256"}
 
     def test_grant_response_cache_control(self: Self) -> None:
         req = GrantRequest(
@@ -817,6 +1184,95 @@ class TestAuthServer(TestCase):
         assert claims["scopes"] == ["test.localhost"]
         assert claims["organization_id"] == "SE0123456789"
         assert claims["source"] == "metadata.example.com"
+
+    def _post_bound_mtls_grant(self: Self, entity_id: str, client_cert_str: str) -> httpx.Response:
+        req = GrantRequest(client=Client(key=entity_id), access_token=[AccessTokenRequest()])
+        return self.client.post(
+            "/transaction", json=req.model_dump(exclude_none=True), headers={"Client-Cert": client_cert_str}
+        )
+
+    @mock.patch("aiohttp.ClientSession.get", new_callable=AsyncMock)
+    def test_tls_fed_flow_bound_token(self: Self, mock_metadata: AsyncMock) -> None:
+        entity_id = "https://test.localhost"
+        metadata_jws = self._setup_remote_tls_fed_test(entity_id=entity_id)
+        mock_metadata.return_value = MockResponse(content=metadata_jws)
+
+        response = self._post_bound_mtls_grant(entity_id=entity_id, client_cert_str=self.client_cert_str)
+        assert response.status_code == 200, response.text
+        claims = self._assert_bound_token(response.json()["access_token"])
+        assert claims["auth_source"] == AuthSource.TLSFED
+        assert claims["entity_id"] == entity_id
+        assert claims["cnf"] == {"x5t#S256": rfc8705_fingerprint(self.client_cert)}
+        assert claims["gnap_proof"] == {"method": "mtls"}
+
+    @mock.patch("aiohttp.ClientSession.get", new_callable=AsyncMock)
+    def test_tls_fed_flow_multi_certs_bound_token(self: Self, mock_metadata: AsyncMock) -> None:
+        entity_id = "https://test.localhost"
+        _, new_client_cert = create_cert(common_name="test.localhost")
+        new_client_cert_str = serialize_certificate(cert=new_client_cert)
+        metadata_jws = self._setup_remote_tls_fed_test(
+            entity_id=entity_id, client_certs=[new_client_cert_str, self.client_cert_str]
+        )
+        mock_metadata.return_value = MockResponse(content=metadata_jws)
+
+        # each certificate in the metadata gets a token bound to that certificate
+        for cert in [new_client_cert, self.client_cert]:
+            response = self._post_bound_mtls_grant(entity_id=entity_id, client_cert_str=serialize_certificate(cert))
+            assert response.status_code == 200, response.text
+            claims = self._assert_bound_token(response.json()["access_token"])
+            assert claims["cnf"] == {"x5t#S256": rfc8705_fingerprint(cert)}
+            assert claims["gnap_proof"] == {"method": "mtls"}
+
+    @mock.patch("aiohttp.ClientSession.get", new_callable=AsyncMock)
+    def test_tls_fed_flow_only_second_key_verifies_bound_token(self: Self, mock_metadata: AsyncMock) -> None:
+        # the first key in the metadata is tried and fails, the token must be bound to the key that matched
+        entity_id = "https://test.localhost"
+        _, other_cert = create_cert(common_name="test.localhost")
+        metadata_jws = self._setup_remote_tls_fed_test(
+            entity_id=entity_id, client_certs=[serialize_certificate(other_cert), self.client_cert_str]
+        )
+        mock_metadata.return_value = MockResponse(content=metadata_jws)
+
+        response = self._post_bound_mtls_grant(entity_id=entity_id, client_cert_str=self.client_cert_str)
+        assert response.status_code == 200, response.text
+        claims = self._assert_bound_token(response.json()["access_token"])
+        assert claims["cnf"] == {"x5t#S256": rfc8705_fingerprint(self.client_cert)}
+        assert claims["cnf"]["x5t#S256"] != rfc8705_fingerprint(other_cert)
+
+    @mock.patch("aiohttp.ClientSession.get", new_callable=AsyncMock)
+    def test_mdq_flow_bound_token(self: Self, mock_mdq: AsyncMock) -> None:
+        self.config["auth_flows"] = json.dumps(["TestFlow", "MDQFlow"])
+        self._update_app_config(config=self.config)
+        mock_mdq.return_value = MockResponse(content=self.mdq_response)
+
+        response = self._post_bound_mtls_grant(entity_id="test.localhost", client_cert_str=self.client_cert_str)
+        assert response.status_code == 200, response.text
+        claims = self._assert_bound_token(response.json()["access_token"])
+        assert claims["auth_source"] == AuthSource.MDQ
+        assert claims["entity_id"] == "https://test.localhost"
+        assert claims["cnf"] == {"x5t#S256": rfc8705_fingerprint(self.client_cert)}
+        assert claims["gnap_proof"] == {"method": "mtls"}
+
+    @mock.patch("auth_server.flows.mdq_data_to_keys", new_callable=AsyncMock)
+    @mock.patch("aiohttp.ClientSession.get", new_callable=AsyncMock)
+    def test_mdq_flow_only_second_key_verifies_bound_token(
+        self: Self, mock_mdq: AsyncMock, mock_keys: AsyncMock
+    ) -> None:
+        self.config["auth_flows"] = json.dumps(["TestFlow", "MDQFlow"])
+        self._update_app_config(config=self.config)
+        mock_mdq.return_value = MockResponse(content=self.mdq_response)
+        _, other_cert = create_cert(common_name="test.localhost")
+        mock_keys.return_value = [
+            Key(proof=Proof(method=ProofMethod.MTLS), cert_S256=rfc8705_fingerprint(other_cert)),
+            Key(proof=Proof(method=ProofMethod.MTLS), cert_S256=rfc8705_fingerprint(self.client_cert)),
+        ]
+
+        response = self._post_bound_mtls_grant(entity_id="test.localhost", client_cert_str=self.client_cert_str)
+        assert response.status_code == 200, response.text
+        claims = self._assert_bound_token(response.json()["access_token"])
+        assert claims["auth_source"] == AuthSource.MDQ
+        assert claims["cnf"] == {"x5t#S256": rfc8705_fingerprint(self.client_cert)}
+        assert claims["cnf"]["x5t#S256"] != rfc8705_fingerprint(other_cert)
 
     @mock.patch("aiohttp.ClientSession.get", new_callable=AsyncMock)
     def test_tls_fed_flow_remote_metadata_expired_client_cert(self: Self, mock_metadata: AsyncMock) -> None:
@@ -1809,7 +2265,9 @@ class TestAuthServer(TestCase):
         assert claims["saml_issuer"] == "https://idp.example.com"
         assert claims["saml_eppn"] == "test@example.com"
 
-    def _jws_interaction_grant(self: Self) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
+    def _jws_interaction_grant(
+        self: Self, bearer: bool = True
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, str]]:
         """Start a pending JWS grant, return the continue object, the JWS header and the request headers."""
         self.config["auth_flows"] = json.dumps(["InteractionFlow"])
         self._update_app_config(config=self.config)
@@ -1818,7 +2276,7 @@ class TestAuthServer(TestCase):
         client_jwk = ECJWK(**client_key_dict)
         req = GrantRequest(
             client=Client(key=Key(proof=Proof(method=ProofMethod.JWS), jwk=client_jwk)),
-            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER] if bearer else None)],
             interact=InteractionRequest(start=[StartInteractionMethod.REDIRECT]),
         )
         jws_header = {

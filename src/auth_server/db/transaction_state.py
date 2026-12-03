@@ -65,6 +65,8 @@ class TransactionState(BaseModel, ABC):
     continue_access_token: str | None = None
     token_reference: str | None = None
     token_management_access_token: str | None = None
+    # True if the issued access token is bound to the client key, False for bearer tokens
+    access_token_bound: bool = False
     # meta
     auth_source: AuthSource | None = None
     flow_name: str
@@ -136,6 +138,14 @@ class TransactionStateDB(BaseDB):
                 "unique": True,
                 "partialFilterExpression": {"external_id": {"$type": "string"}},
             },
+        }
+        indexes["token-reference"] = {
+            "key": [("token_reference", 1)],
+            "partialFilterExpression": {"token_reference": {"$type": "string"}},
+        }
+        indexes["continue-access-token"] = {
+            "key": [("continue_access_token", 1)],
+            "partialFilterExpression": {"continue_access_token": {"$type": "string"}},
         }
         await db.setup_indexes(indexes=indexes)
         return db
