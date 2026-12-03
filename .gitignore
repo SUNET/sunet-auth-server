@@ -135,3 +135,11 @@ dmypy.json
 # JWKS
 keystore.jwks
 
+
+# Local credentials and test identities in scripts/
+scripts/*.key
+scripts/*.crt
+scripts/*.p12
+scripts/*.pem
+scripts/*.jwks
+scripts/*.jws
