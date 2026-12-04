@@ -12,6 +12,7 @@ from pymongo.errors import DuplicateKeyError, OperationFailure, ServerSelectionT
 
 from auth_server.db.client import BaseDB, MultipleDocumentsReturned
 from auth_server.db.mongo_cache import MongoCache
+from auth_server.db.proof_nonce import ProofNonceDB
 from auth_server.db.transaction_state import (
     INDEX_RETRY_INTERVAL,
     INDEXES,
@@ -365,3 +366,25 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
             await TransactionStateDB.init(db_client=self.db_client)
             await TransactionStateDB.init(db_client=self.db_client)
         assert calls == 2
+
+
+class TestProofNonceDBIndexSetup(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self: Self) -> None:
+        self.mongo_db = MongoTemporaryInstance.get_instance()
+        self.db_client = AsyncIOMotorClient(self.mongo_db.uri, tz_aware=True)
+
+    async def asyncTearDown(self: Self) -> None:
+        await ProofNonceDB(db_client=self.db_client, ttl=timedelta(seconds=60))._drop_whole_collection()
+        self.db_client.close()
+
+    async def test_failed_index_setup_fails_closed(self: Self) -> None:
+        with (
+            patch.object(BaseDB, "setup_indexes", AsyncMock(return_value=False)),
+            pytest.raises(RuntimeError, match="replay protection"),
+        ):
+            await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+
+    async def test_index_setup_ok(self: Self) -> None:
+        db = await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+        assert await db.check_and_store(key_fingerprint="fp", nonce="n") is True
+        assert await db.check_and_store(key_fingerprint="fp", nonce="n") is False
