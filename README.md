@@ -579,7 +579,7 @@ otherwise a bound token is usable as a plain bearer token:
 
 | Method | Check |
 | ------ | ----- |
-| `httpsig` | signature covers `@method`, `@target-uri` and `authorization`, verified with `cnf.jwk` |
+| `httpsig` | signature verified with `cnf.jwk` using the algorithm in `gnap_proof.alg` (the `alg` signature parameter must not be used), with `keyid` equal to the `kid` of the key and `tag="gnap"`. It covers `@method`, `@target-uri` and `authorization`, and for a request with a body also `content-digest` (and `content-type` when `proof_httpsig_require_content_type` is set). `Content-Digest` is verified against the raw body using `gnap_proof.content-digest-alg`, otherwise a captured signature can be reused with a modified body. `created` must be recent (the AS allows `proof_httpsig_max_age`) and a signed `nonce` should be accepted only once (the AS can require it with `proof_httpsig_nonce_required`), otherwise a captured request can be replayed for the lifetime of the token |
 | `jws` / `jwsd` | signature verified with `cnf.jwk`, and the protected header checked against the request: `htm` is the HTTP method, `uri` is the full request URI including path and query, `created` is recent (the AS allows `proof_jws_max_age`, 5 minutes by default), and `ath` is `b64url(SHA256(access token))`. The signature also covers the request body (`jws` payload, `jwsd` detached payload). Checking only `ath` and the signature allows a captured request to be replayed against another URI or method |
 | `mtls` | RFC 8705 SHA-256 thumbprint of the client certificate equals `cnf["x5t#S256"]` |
 
