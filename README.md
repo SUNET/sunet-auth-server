@@ -580,7 +580,7 @@ otherwise a bound token is usable as a plain bearer token:
 | Method | Check |
 | ------ | ----- |
 | `httpsig` | signature covers `@method`, `@target-uri` and `authorization`, verified with `cnf.jwk` |
-| `jws` / `jwsd` | `ath` header is `b64url(SHA256(access token))`, signature verified with `cnf.jwk` |
+| `jws` / `jwsd` | signature verified with `cnf.jwk`, and the protected header checked against the request: `htm` is the HTTP method, `uri` is the full request URI including path and query, `created` is recent (the AS allows `proof_jws_max_age`, 5 minutes by default), and `ath` is `b64url(SHA256(access token))`. The signature also covers the request body (`jws` payload, `jwsd` detached payload). Checking only `ath` and the signature allows a captured request to be replayed against another URI or method |
 | `mtls` | RFC 8705 SHA-256 thumbprint of the client certificate equals `cnf["x5t#S256"]` |
 
 ### mTLS trust boundary
