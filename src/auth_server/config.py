@@ -86,6 +86,8 @@ class AuthServerConfig(BaseSettings):
     auth_token_issuer: str
     auth_token_audience: str | None = Field(default=None)
     auth_token_expires_in: timedelta = Field(default=timedelta(hours=10))
+    # allow clients to request bearer access tokens, key-bound tokens are issued otherwise
+    allow_bearer_tokens: bool = True
     http_client_timeout: timedelta = Field(default=timedelta(seconds=10), gt=timedelta(0))
     proof_jws_max_age: timedelta = Field(default=timedelta(minutes=5))
     proof_httpsig_max_age: timedelta = Field(default=timedelta(minutes=5))

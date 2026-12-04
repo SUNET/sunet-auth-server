@@ -196,6 +196,27 @@ class TestAuthServer(TestCase):
                 assert response.status_code == 401
                 assert response.json()["error"]["description"] == expected_result
 
+    def test_mtls_transaction_bound_token(self: Self) -> None:
+        cert = self._load_cert(filename="bolag_a.crt")
+        req = GrantRequest(
+            client=Client(key=Key(proof=Proof(method=ProofMethod.MTLS), cert_S256=rfc8705_fingerprint(cert=cert))),
+            access_token=[AccessTokenRequest()],
+        )
+        response = self.client.post(
+            "/transaction",
+            json=req.model_dump(exclude_none=True),
+            headers={"Client-Cert": serialize_certificate(cert=cert)},
+        )
+        assert response.status_code == 200, response.text
+        access_token = response.json()["access_token"]
+        assert "flags" not in access_token
+        assert "key" not in access_token
+        claims = self._get_access_token_claims(access_token=access_token, client=self.client)
+        assert claims["auth_source"] == AuthSource.CA
+        assert claims["organization_id"] == "SE5560000167"
+        assert claims["cnf"] == {"x5t#S256": rfc8705_fingerprint(cert=cert)}
+        assert claims["gnap_proof"] == {"method": "mtls"}
+
     def test_mtls_transaction_cert_from_unknown_ca_tries_next_flow(self: Self) -> None:
         # a certificate from a CA this flow does not know just means the client belongs to another flow
         self.config["auth_flows"] = json.dumps(["CAFlow", "TestFlow"])

@@ -182,6 +182,12 @@ def _load_client_key(gnap_key: Key) -> _ClientKey:
     )
 
 
+def resolved_httpsig_parameters(gnap_key: Key) -> tuple[str, str]:
+    """The validated RFC 9421 algorithm name and Content-Digest algorithm that a proof of this key is checked with."""
+    client_key = _load_client_key(gnap_key)
+    return client_key.algorithm.name, client_key.content_digest_alg
+
+
 def _parse_dictionary_header(request: ContextRequest, name: str) -> dict[str, SFMember]:
     def reject_duplicate(key: str, context: str) -> None:
         if context == "dictionary":

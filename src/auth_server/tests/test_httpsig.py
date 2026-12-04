@@ -238,13 +238,14 @@ class TestHttpsig(TestCase):
         key_dict: dict[str, Any] | str,
         proof: str | dict[str, Any] = "httpsig",
         interact: bool = False,
+        bearer: bool = True,
     ) -> bytes:
         client_key: dict[str, Any] | str
         if isinstance(key_dict, str):
             client_key = key_dict  # key reference
         else:
             client_key = {"proof": proof, "jwk": key_dict}
-        grant: dict[str, Any] = {"access_token": {"flags": ["bearer"]}, "client": {"key": client_key}}
+        grant: dict[str, Any] = {"access_token": {"flags": ["bearer"] if bearer else []}, "client": {"key": client_key}}
         if interact:
             grant["interact"] = {"start": ["redirect"]}
         # not the most compact form, the digest has to be calculated over exactly what is sent
@@ -1088,6 +1089,55 @@ class TestHttpsig(TestCase):
         # the grant is gone
         headers = self._continue_headers("DELETE", continue_uri, token, None, created=int(utc_now().timestamp()) + 1)
         assert self.client.delete(continue_uri, headers=headers).status_code == 404
+
+    def test_bound_token_issued_for_httpsig_key(self: Self) -> None:
+        cases: list[tuple[str | dict[str, Any], dict[str, str]]] = [
+            # string form, the algorithm comes from the key and the digest algorithm is the default
+            ("httpsig", {"method": "httpsig", "alg": "ecdsa-p256-sha256", "content-digest-alg": "sha-256"}),
+            (
+                {"method": "httpsig", "alg": "ecdsa-p256-sha256", "content-digest-alg": "sha-256"},
+                {"method": "httpsig", "alg": "ecdsa-p256-sha256", "content-digest-alg": "sha-256"},
+            ),
+        ]
+        for proof, expected in cases:
+            with self.subTest(proof=proof):
+                body = self._grant_body(public_jwk(self.key, alg="ES256"), proof=proof, bearer=False)
+                response = self._post_transaction(body)
+                assert response.status_code == 200, response.text
+                access_token = response.json()["access_token"]
+                assert "flags" not in access_token
+                assert "key" not in access_token
+                claims = self._get_access_token_claims(access_token)
+                assert claims["cnf"]["jwk"] == {
+                    k: v for k, v in self.key.export_public(as_dict=True).items() if k in {"kty", "crv", "x", "y"}
+                }
+                assert "d" not in claims["cnf"]["jwk"]
+                assert claims["gnap_proof"] == expected
+
+    def test_bound_token_resolved_algorithm_for_all_key_types(self: Self) -> None:
+        # a string form proof takes the algorithm from jwk.alg, the token has to tell the resource server which
+        for jws_alg in ["ES384", "RS256", "PS512", "EdDSA", "Ed25519"]:
+            with self.subTest(alg=jws_alg):
+                key = generate_key(jws_alg)
+                body = self._grant_body(public_jwk(key, alg=jws_alg), bearer=False)
+                response = self._post_transaction(body, alg=jws_alg, key=key)
+                assert response.status_code == 200, response.text
+                claims = self._get_access_token_claims(response.json()["access_token"])
+                assert claims["gnap_proof"] == {
+                    "method": "httpsig",
+                    "alg": ALGS[jws_alg],
+                    "content-digest-alg": "sha-256",
+                }
+
+    def test_bound_token_revoke_with_httpsig(self: Self) -> None:
+        body = self._grant_body(public_jwk(self.key, alg="ES256"), bearer=False)
+        manage = self._post_transaction(body).json()["access_token"]["manage"]
+        mgmt_token = manage["access_token"]["value"]
+
+        headers = self._continue_headers("DELETE", manage["uri"], mgmt_token, None, key=generate_key("ES256"))
+        self._assert_invalid_client(self.client.delete(manage["uri"], headers=headers))
+        headers = self._continue_headers("DELETE", manage["uri"], mgmt_token, None)
+        assert self.client.delete(manage["uri"], headers=headers).status_code == 204
 
     def test_delete_token(self: Self) -> None:
         body = self._grant_body(public_jwk(self.key, alg="ES256"))
