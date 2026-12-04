@@ -1,16 +1,27 @@
 import asyncio
+import time
 from datetime import timedelta
-from typing import Self
+from typing import Any, Self
 from unittest import IsolatedAsyncioTestCase
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import MongoClient
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, OperationFailure, ServerSelectionTimeoutError
 
 from auth_server.db.client import BaseDB, MultipleDocumentsReturned
 from auth_server.db.mongo_cache import MongoCache
-from auth_server.db.transaction_state import FlowState, TestState, TransactionStateDB
+from auth_server.db.proof_nonce import ProofNonceDB
+from auth_server.db.transaction_state import (
+    INDEX_RETRY_INTERVAL,
+    INDEXES,
+    FlowState,
+    TestState,
+    TransactionStateDB,
+    _get_index_state,
+    get_transaction_state_db,
+)
 from auth_server.models.gnap import AccessTokenFlags, AccessTokenRequest, Client, GrantRequest, Key, Proof, ProofMethod
 from auth_server.testing import MongoTemporaryInstance
 
@@ -257,3 +268,123 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
         stored = await self.transaction_state_db.get_state_by_transaction_id(transaction_id=state.transaction_id)
         assert stored is not None
         assert stored.expires_at == expires_at_before
+
+
+class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self: Self) -> None:
+        self.mongo_db = MongoTemporaryInstance.get_instance()
+        self.db_client = AsyncIOMotorClient(self.mongo_db.uri, tz_aware=True)
+        self.other_client = AsyncIOMotorClient(self.mongo_db.uri, tz_aware=True)
+
+    async def asyncTearDown(self: Self) -> None:
+        await TransactionStateDB(db_client=self.db_client)._drop_whole_collection()
+        self.db_client.close()
+        self.other_client.close()
+
+    async def test_setup_indexes_runs_once_per_client(self: Self) -> None:
+        original = BaseDB.setup_indexes
+        with patch.object(BaseDB, "setup_indexes", autospec=True, side_effect=original) as mock_setup:
+            for _ in range(3):
+                await TransactionStateDB.init(db_client=self.db_client)
+            assert mock_setup.call_count == 1
+            # a new client gets its own setup
+            await TransactionStateDB.init(db_client=self.other_client)
+            await TransactionStateDB.init(db_client=self.other_client)
+            assert mock_setup.call_count == 2
+
+    async def test_get_transaction_state_db_runs_setup_once(self: Self) -> None:
+        original = BaseDB.setup_indexes
+        with (
+            patch("auth_server.db.transaction_state.get_motor_client", AsyncMock(return_value=self.db_client)),
+            patch.object(BaseDB, "setup_indexes", autospec=True, side_effect=original) as mock_setup,
+        ):
+            for _ in range(3):
+                assert await get_transaction_state_db() is not None
+            assert mock_setup.call_count == 1
+
+    async def test_failing_create_index_does_not_break_init(self: Self) -> None:
+        with patch(
+            "motor.motor_asyncio.AsyncIOMotorCollection.create_index",
+            AsyncMock(side_effect=OperationFailure("index build failed")),
+        ):
+            db = await TransactionStateDB.init(db_client=self.db_client)
+        # requests still work
+        state = TestState(
+            flow_name="TestFlow",
+            grant_request=GrantRequest(
+                client=Client(key=Key(proof=Proof(method=ProofMethod.TEST))),
+                access_token=AccessTokenRequest(flags=[AccessTokenFlags.BEARER]),
+            ),
+        )
+        await db.save(state=state, expires_in=timedelta(minutes=10))
+        assert await db.get_state_by_transaction_id(transaction_id=state.transaction_id) is not None
+        assert INDEXES["auto-discard"]["key"] == [("expires_at", 1)]  # constant not mutated
+        # a failed index build is not treated as success
+        assert _get_index_state(self.db_client).indexed is False
+
+    async def test_failed_index_setup_is_retried_after_backoff(self: Self) -> None:
+        original = BaseDB.setup_indexes
+        now = time.monotonic()
+        with patch.object(BaseDB, "setup_indexes", autospec=True, side_effect=original) as mock_setup:
+            with (
+                patch("auth_server.db.transaction_state.time.monotonic", return_value=now),
+                patch(
+                    "motor.motor_asyncio.AsyncIOMotorCollection.create_index",
+                    AsyncMock(side_effect=OperationFailure("index build failed")),
+                ),
+            ):
+                await TransactionStateDB.init(db_client=self.db_client)
+                assert _get_index_state(self.db_client).indexed is False
+                assert mock_setup.call_count == 1
+            # within the back-off no new attempt is made
+            with patch("auth_server.db.transaction_state.time.monotonic", return_value=now + INDEX_RETRY_INTERVAL - 1):
+                await TransactionStateDB.init(db_client=self.db_client)
+                assert mock_setup.call_count == 1
+                assert _get_index_state(self.db_client).indexed is False
+            # after the back-off it retries and, as create_index now works, becomes indexed
+            with patch("auth_server.db.transaction_state.time.monotonic", return_value=now + INDEX_RETRY_INTERVAL + 1):
+                await TransactionStateDB.init(db_client=self.db_client)
+                assert mock_setup.call_count == 2
+                assert _get_index_state(self.db_client).indexed is True
+                await TransactionStateDB.init(db_client=self.db_client)
+                assert mock_setup.call_count == 2
+
+    async def test_setup_failure_is_not_cached(self: Self) -> None:
+        original = BaseDB.setup_indexes
+        calls = 0
+
+        async def flaky(self_: BaseDB, indexes: dict[str, Any]) -> bool:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ServerSelectionTimeoutError("mongo down")
+            return await original(self_, indexes)
+
+        with patch.object(BaseDB, "setup_indexes", flaky):
+            with pytest.raises(ServerSelectionTimeoutError):
+                await TransactionStateDB.init(db_client=self.db_client)
+            await TransactionStateDB.init(db_client=self.db_client)
+            await TransactionStateDB.init(db_client=self.db_client)
+        assert calls == 2
+
+
+class TestProofNonceDBIndexSetup(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self: Self) -> None:
+        self.mongo_db = MongoTemporaryInstance.get_instance()
+        self.db_client = AsyncIOMotorClient(self.mongo_db.uri, tz_aware=True)
+
+    async def asyncTearDown(self: Self) -> None:
+        await ProofNonceDB(db_client=self.db_client, ttl=timedelta(seconds=60))._drop_whole_collection()
+        self.db_client.close()
+
+    async def test_failed_index_setup_fails_closed(self: Self) -> None:
+        with (
+            patch.object(BaseDB, "setup_indexes", AsyncMock(return_value=False)),
+            pytest.raises(RuntimeError, match="replay protection"),
+        ):
+            await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+
+    async def test_index_setup_ok(self: Self) -> None:
+        db = await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+        assert await db.check_and_store(key_fingerprint="fp", nonce="n") is True
+        assert await db.check_and_store(key_fingerprint="fp", nonce="n") is False

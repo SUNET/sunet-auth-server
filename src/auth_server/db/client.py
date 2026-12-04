@@ -8,6 +8,7 @@ from weakref import WeakKeyDictionary
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import MongoClient, WriteConcern
+from pymongo.errors import OperationFailure
 
 from auth_server.config import AuthServerConfig, load_config
 
@@ -246,19 +247,35 @@ class BaseDB:
         result = await self._coll.delete_one(spec_or_id)
         return result.acknowledged
 
-    async def setup_indexes(self: Self, indexes: dict[str, Any]) -> None:
+    async def setup_indexes(self: Self, indexes: dict[str, Any]) -> bool:
         """
         To update an index add a new item in indexes and remove the previous version.
+
+        An OperationFailure for one index is logged and does not stop the other indexes from being set up.
+
+        :return: True if all indexes were dropped/created successfully, False if any operation failed
         """
         # indexes={'index-name': {'key': [('key', 1)], 'param1': True, 'param2': False}, }  # noqa: ERA001
         # http://docs.mongodb.org/manual/reference/method/db.collection.ensureIndex/
         default_indexes = ["_id_"]  # _id_ index can not be deleted from a mongo collection
         current_indexes = await self._coll.index_information()
+        success = True
         for name in current_indexes:
             if name not in indexes and name not in default_indexes:
-                await self._coll.drop_index(name)
+                try:
+                    await self._coll.drop_index(name)
+                except OperationFailure:
+                    logger.exception(f"failed to drop index {name}")
+                    success = False
         for name, params in indexes.items():
             if name not in current_indexes:
-                key = params.pop("key")
-                params["name"] = name
-                await self._coll.create_index(key, **params)
+                # copy so that a shared (module level) indexes definition is not mutated
+                index_params = dict(params)
+                key = index_params.pop("key")
+                index_params["name"] = name
+                try:
+                    await self._coll.create_index(key, **index_params)
+                except OperationFailure:
+                    logger.exception(f"failed to create index {name}")
+                    success = False
+        return success

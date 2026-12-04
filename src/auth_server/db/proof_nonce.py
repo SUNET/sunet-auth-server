@@ -38,7 +38,9 @@ class ProofNonceDB(BaseDB):
         }
         # leftovers from before nonces were scoped by key fingerprint would all collide in the unique index
         await db._coll.delete_many({"key_fingerprint": {"$exists": False}})
-        await db.setup_indexes(indexes=indexes)
+        # replay protection depends on the unique index, so a failed setup must not hand out a usable store
+        if not await db.setup_indexes(indexes=indexes):
+            raise RuntimeError("could not set up the proof_nonces indexes, refusing to run without replay protection")
         return db
 
     async def check_and_store(self: Self, key_fingerprint: str, nonce: str) -> bool:
