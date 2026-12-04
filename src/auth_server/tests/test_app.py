@@ -494,14 +494,16 @@ class TestAuthServer(TestCase):
         return TestFlow(request=request, config=load_config(), signing_key=self.client_jwk, state=state.to_dict())
 
     def test_mtls_no_certificate_to_bind(self: Self) -> None:
+        flow = self._mtls_flow(client_cert=None)
         with self.assertRaises(StopTransactionException) as cm:
-            self._mtls_flow(client_cert=None)._build_confirmation()
+            flow._build_confirmation()
         assert cm.exception.status_code == 400
         assert cm.exception.detail == "no certificate to bind the access token to"
 
     def test_mtls_unloadable_certificate_to_bind(self: Self) -> None:
+        flow = self._mtls_flow(client_cert="not a certificate")
         with self.assertRaises(StopTransactionException) as cm:
-            self._mtls_flow(client_cert="not a certificate")._build_confirmation()
+            flow._build_confirmation()
         assert cm.exception.status_code == 400
         assert cm.exception.detail == "could not load certificate to bind to"
 
@@ -520,8 +522,9 @@ class TestAuthServer(TestCase):
         flow = TestFlow(
             request=mock.MagicMock(), config=load_config(), signing_key=self.client_jwk, state=state.to_dict()
         )
+        coroutine = flow.handle_access_token()
         with self.assertRaises(StopTransactionException) as cm:
-            asyncio.run(flow.handle_access_token())
+            asyncio.run(coroutine)
         assert cm.exception.status_code == 400
 
     def test_interaction_flow_bound_token(self: Self) -> None:

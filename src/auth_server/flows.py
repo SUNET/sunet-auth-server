@@ -516,8 +516,8 @@ class CommonFlow(BaseAuthFlow):
         if key.jwk is not None:
             try:
                 public_jwk = JWK(**key.jwk.model_dump(exclude_none=True, by_alias=True)).export_public(as_dict=True)
-            except (JWException, ValueError, TypeError) as e:
-                logger.error(f"could not export public key: {e}")
+            except (JWException, ValueError, TypeError):
+                logger.exception("could not export public key")
                 raise StopTransactionException(status_code=400, detail="could not use key for key-bound access token")
             # Only key material goes into the signed token. Other public members (kid, alg, x5u, x5c, ...) are
             # client controlled and unvalidated, so they must not be echoed into an AS-signed claim.
