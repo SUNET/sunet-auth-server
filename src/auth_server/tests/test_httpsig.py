@@ -1092,7 +1092,8 @@ class TestHttpsig(TestCase):
 
     def test_bound_token_issued_for_httpsig_key(self: Self) -> None:
         cases: list[tuple[str | dict[str, Any], dict[str, str]]] = [
-            ("httpsig", {"method": "httpsig"}),
+            # string form, the algorithm comes from the key and the digest algorithm is the default
+            ("httpsig", {"method": "httpsig", "alg": "ecdsa-p256-sha256", "content-digest-alg": "sha-256"}),
             (
                 {"method": "httpsig", "alg": "ecdsa-p256-sha256", "content-digest-alg": "sha-256"},
                 {"method": "httpsig", "alg": "ecdsa-p256-sha256", "content-digest-alg": "sha-256"},
@@ -1112,6 +1113,21 @@ class TestHttpsig(TestCase):
                 }
                 assert "d" not in claims["cnf"]["jwk"]
                 assert claims["gnap_proof"] == expected
+
+    def test_bound_token_resolved_algorithm_for_all_key_types(self: Self) -> None:
+        # a string form proof takes the algorithm from jwk.alg, the token has to tell the resource server which
+        for jws_alg in ["ES384", "RS256", "PS512", "EdDSA", "Ed25519"]:
+            with self.subTest(alg=jws_alg):
+                key = generate_key(jws_alg)
+                body = self._grant_body(public_jwk(key, alg=jws_alg), bearer=False)
+                response = self._post_transaction(body, alg=jws_alg, key=key)
+                assert response.status_code == 200, response.text
+                claims = self._get_access_token_claims(response.json()["access_token"])
+                assert claims["gnap_proof"] == {
+                    "method": "httpsig",
+                    "alg": ALGS[jws_alg],
+                    "content-digest-alg": "sha-256",
+                }
 
     def test_bound_token_revoke_with_httpsig(self: Self) -> None:
         body = self._grant_body(public_jwk(self.key, alg="ES256"), bearer=False)

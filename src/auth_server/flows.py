@@ -72,7 +72,7 @@ from auth_server.models.gnap import (
 )
 from auth_server.models.jose import KeyType
 from auth_server.proof.common import lookup_client_key_from_config
-from auth_server.proof.httpsig import check_httpsig_proof
+from auth_server.proof.httpsig import check_httpsig_proof, resolved_httpsig_parameters
 from auth_server.proof.jws import check_jws_proof, check_jwsd_proof
 from auth_server.proof.mtls import check_mtls_proof
 from auth_server.time_utils import utc_now
@@ -491,12 +491,16 @@ class CommonFlow(BaseAuthFlow):
         if not early and key.proof.method is not ProofMethod.MTLS and key.jwk is None:
             raise StopTransactionException(status_code=400, detail="no key to bind the access token to")
 
-    def _build_confirmation(self: Self) -> tuple[Confirmation, Proof]:
-        """Build the cnf claim (RFC 7800) for the key the client instance proved possession of."""
+    def _client_key(self: Self) -> Key:
         client = self.state.grant_request.client
         key = client.key if isinstance(client, Client) else None
         if not isinstance(key, Key):
             raise StopTransactionException(status_code=400, detail="no client key to bind the access token to")
+        return key
+
+    def _build_confirmation(self: Self) -> tuple[Confirmation, Proof]:
+        """Build the cnf claim (RFC 7800) for the key the client instance proved possession of."""
+        key = self._client_key()
         self._check_key_bindable(key)
 
         if key.proof.method is ProofMethod.MTLS:
@@ -535,12 +539,12 @@ class CommonFlow(BaseAuthFlow):
             claims.cnf, proof = self._build_confirmation()
             claims.gnap_proof = {"method": proof.method.value}
             # alg and content-digest-alg are only validated for httpsig, for other methods they are unchecked
-            # client input and must not be put in a signed token
+            # client input and must not be put in a signed token. For httpsig the resolved values are used, as
+            # the string form of the proof takes the algorithm from the key (jwk.alg) and the digest from a default.
             if proof.method == ProofMethod.HTTPSIG:
-                if proof.alg is not None:
-                    claims.gnap_proof["alg"] = proof.alg
-                if proof.content_digest_alg is not None:
-                    claims.gnap_proof["content-digest-alg"] = proof.content_digest_alg.lower()
+                alg, content_digest_alg = resolved_httpsig_parameters(self._client_key())
+                claims.gnap_proof["alg"] = alg
+                claims.gnap_proof["content-digest-alg"] = content_digest_alg
 
         # Create access token
         token = jwt.JWT(header={"alg": "ES256", "kid": self.config.signing_key_id}, claims=claims.to_rfc7519())
