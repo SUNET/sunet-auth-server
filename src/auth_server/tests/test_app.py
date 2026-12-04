@@ -470,18 +470,26 @@ class TestAuthServer(TestCase):
             flow._build_confirmation()
         assert cm.exception.status_code == 400
 
-    def test_symmetric_key_bound_token_rejected(self: Self) -> None:
-        # rejected when the access token request is handled, before any proof is checked
-        oct_key = jwk.JWK.generate(kty="oct", size=256, kid="oct-key")
-        req = GrantRequest(
-            client=Client(
-                key=Key(proof=Proof(method=ProofMethod.JWS), jwk=SymmetricJWK(**oct_key.export(as_dict=True)))
-            ),
-            access_token=[AccessTokenRequest()],
+    def _flow_for_key(self: Self, key: Key) -> TestFlow:
+        state = TestState(
+            grant_request=GrantRequest(client=Client(key=key), access_token=[AccessTokenRequest()]),
+            flow_name="TestFlow",
         )
-        response = self.client.post("/transaction", json=req.model_dump(exclude_none=True))
-        assert response.status_code == 400, response.text
-        assert "access_token" not in response.json()
+        return TestFlow(
+            request=mock.MagicMock(), config=load_config(), signing_key=self.client_jwk, state=state.to_dict()
+        )
+
+    def test_symmetric_key_bound_token_rejected_early(self: Self) -> None:
+        # rejected when the access token request is handled, before any proof is checked or user interaction
+        oct_key = jwk.JWK.generate(kty="oct", size=256, kid="oct-key")
+        flow = self._flow_for_key(
+            Key(proof=Proof(method=ProofMethod.JWS), jwk=SymmetricJWK(**oct_key.export(as_dict=True)))
+        )
+        coroutine = flow.handle_access_token()
+        with self.assertRaises(StopTransactionException) as cm:
+            asyncio.run(coroutine)
+        assert cm.exception.status_code == 400
+        assert cm.exception.detail == "symmetric keys can not be used for key-bound access tokens"
 
     def _mtls_flow(self: Self, client_cert: str | None) -> TestFlow:
         key = Key(proof=Proof(method=ProofMethod.MTLS), cert=self.client_cert_str)
@@ -514,18 +522,12 @@ class TestAuthServer(TestCase):
 
     def test_unbindable_key_rejected_early(self: Self) -> None:
         # a request that can never be bound is rejected when the access token is handled, not after interaction
-        key = Key(proof=Proof(method=ProofMethod.TEST))
-        state = TestState(
-            grant_request=GrantRequest(client=Client(key=key), access_token=[AccessTokenRequest()]),
-            flow_name="TestFlow",
-        )
-        flow = TestFlow(
-            request=mock.MagicMock(), config=load_config(), signing_key=self.client_jwk, state=state.to_dict()
-        )
+        flow = self._flow_for_key(Key(proof=Proof(method=ProofMethod.TEST)))
         coroutine = flow.handle_access_token()
         with self.assertRaises(StopTransactionException) as cm:
             asyncio.run(coroutine)
         assert cm.exception.status_code == 400
+        assert cm.exception.detail == "the proof method of the client key can not be used for key-bound access tokens"
 
     def test_interaction_flow_bound_token(self: Self) -> None:
         continue_response, jws_header, client_header = self._jws_interaction_grant(bearer=False)
