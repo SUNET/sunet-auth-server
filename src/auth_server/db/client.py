@@ -264,8 +264,8 @@ class BaseDB:
             if name not in indexes and name not in default_indexes:
                 try:
                     await self._coll.drop_index(name)
-                except OperationFailure as e:
-                    logger.error(f"failed to drop index {name}: {e}")
+                except OperationFailure:
+                    logger.exception(f"failed to drop index {name}")
                     success = False
         for name, params in indexes.items():
             if name not in current_indexes:
@@ -275,7 +275,7 @@ class BaseDB:
                 index_params["name"] = name
                 try:
                     await self._coll.create_index(key, **index_params)
-                except OperationFailure as e:
-                    logger.error(f"failed to create index {name}: {e}")
+                except OperationFailure:
+                    logger.exception(f"failed to create index {name}")
                     success = False
         return success
