@@ -10,7 +10,7 @@ from typing import Any, Self, TypeVar
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
 
-from auth_server.db.client import BaseDB, ensure_indexes, get_motor_client, required_index_names
+from auth_server.db.client import BaseDB, IndexSetupError, ensure_indexes, get_motor_client, required_index_names
 from auth_server.mdq import MDQData
 from auth_server.models.gnap import Access, GrantRequest, GrantResponse, Key, SubjectRequest
 from auth_server.saml2 import SessionInfo
@@ -209,10 +209,18 @@ class TransactionStateDB(BaseDB):
         missing = {field for field, index_name in _UNIQUE_REFERENCE_INDEXES.items() if index_name not in existing}
         if not missing:
             return
-        if "user_code" in missing:
-            await self._remove_used_user_codes()
-        for field in sorted(missing):
-            await self._remove_duplicates(field)
+        try:
+            if "user_code" in missing:
+                await self._remove_used_user_codes()
+            for field in sorted(missing):
+                await self._remove_duplicates(field)
+        except Exception as e:
+            # the unique indexes are missing and will not be built without the migration: report them as failed so
+            # that a store that was good before fails closed instead of being used without them
+            raise IndexSetupError(
+                f"{self!s} migration for the unique indexes failed",
+                failed={_UNIQUE_REFERENCE_INDEXES[field] for field in missing},
+            ) from e
 
     async def _remove_used_user_codes(self: Self) -> None:
         res = await self._coll.update_many(

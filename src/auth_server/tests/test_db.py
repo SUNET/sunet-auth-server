@@ -693,6 +693,25 @@ class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
         mock_used.assert_not_called()
         mock_duplicates.assert_not_called()
 
+    async def test_failing_migration_with_missing_index_fails_closed(self: Self) -> None:
+        state = get_index_state(self.transaction_state_db, INDEXES)
+        assert state.last_good
+        # an old instance dropped the index, and the migration that has to run before it is rebuilt fails
+        await self.transaction_state_db._coll.drop_index("unique-user-code-v2")
+        with (
+            patch.object(
+                TransactionStateDB, "_remove_duplicates", side_effect=OperationFailure("not authorized", code=13)
+            ),
+            _frozen_time(state.next_setup_at + 1),
+            pytest.raises(OperationFailure),
+        ):
+            await TransactionStateDB.init(db_client=self.db_client)
+        assert not state.last_good
+        assert "unique-user-code-v2" in state.required_failed
+        # during the back-off the store is refused
+        with _frozen_time(state.next_setup_at - 1), pytest.raises(RuntimeError):
+            await TransactionStateDB.init(db_client=self.db_client)
+
     async def test_migration_only_for_the_missing_index(self: Self) -> None:
         state = get_index_state(self.transaction_state_db, INDEXES)
         await self.transaction_state_db._coll.drop_index("unique-interaction-reference-v2")
