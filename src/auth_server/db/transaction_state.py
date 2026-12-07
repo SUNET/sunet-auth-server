@@ -1,11 +1,7 @@
 from __future__ import annotations
 
-import asyncio
-import time
-import weakref
 from abc import ABC
 from collections.abc import Mapping
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Self, TypeVar
@@ -13,7 +9,7 @@ from typing import Any, Self, TypeVar
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
 
-from auth_server.db.client import BaseDB, get_motor_client
+from auth_server.db.client import BaseDB, ensure_indexes, get_motor_client, required_index_names
 from auth_server.mdq import MDQData
 from auth_server.models.gnap import Access, GrantRequest, GrantResponse, Key, SubjectRequest
 from auth_server.saml2 import SessionInfo
@@ -25,18 +21,25 @@ __author__ = "lundberg"
 
 T = TypeVar("T", bound="TransactionState")
 
+# Indexes marked "required" are the ones the store can not run without: expired transactions are only discarded by
+# the TTL index (reads do not check expires_at) and the unique indexes prevent colliding references. The unique
+# reference indexes become effective after the partialFilterExpression fix. The token-reference and
+# continue-access-token indexes are for performance only, so a failure to set them up is logged and retried but does
+# not stop the store from being used.
 INDEXES: dict[str, dict[str, Any]] = {
-    "auto-discard": {"key": [("expires_at", 1)], "expireAfterSeconds": 0},
-    "unique-transaction-id": {"key": [("transaction_id", 1)], "unique": True},
+    "auto-discard": {"key": [("expires_at", 1)], "expireAfterSeconds": 0, "required": True},
+    "unique-transaction-id": {"key": [("transaction_id", 1)], "unique": True, "required": True},
     "unique-interaction-reference": {
         "key": [("interaction_reference", 1)],
         "unique": True,
         "partialFilterExpression": {"external_id": {"$type": "string"}},
+        "required": True,
     },
     "unique-user-code": {
         "key": [("user_code", 1)],
         "unique": True,
         "partialFilterExpression": {"external_id": {"$type": "string"}},
+        "required": True,
     },
     "token-reference": {
         "key": [("token_reference", 1)],
@@ -48,39 +51,7 @@ INDEXES: dict[str, dict[str, Any]] = {
     },
 }
 
-
-# Per motor client index setup state, keyed by id(client). Motor/pymongo clients hash and compare by value (seeds and
-# options), so two distinct clients for the same uri are equal and a WeakSet/WeakKeyDictionary would merge them.
-# Entries are removed when the client is garbage collected, so a reused id can not match a dead client.
-# The lock is created lazily inside the running loop (a motor client is bound to one loop) so it is never bound to
-# another loop than the one using the client.
-@dataclass
-class _IndexState:
-    client_ref: weakref.ref[AsyncIOMotorClient]
-    lock: asyncio.Lock | None = None
-    indexed: bool = False
-    retry_after: float = 0.0  # time.monotonic() value before which a failed setup is not retried
-
-
-INDEX_RETRY_INTERVAL = 60.0  # seconds between index setup attempts after a failed attempt
-
-
-_index_states: dict[int, _IndexState] = {}
-
-
-def _get_index_state(client: AsyncIOMotorClient) -> _IndexState:
-    key = id(client)
-    state = _index_states.get(key)
-    if state is None or state.client_ref() is not client:
-        state = _IndexState(client_ref=weakref.ref(client))
-        _index_states[key] = state
-        weakref.finalize(client, _forget_index_state, key, state)
-    return state
-
-
-def _forget_index_state(key: int, state: _IndexState) -> None:
-    if _index_states.get(key) is state:
-        del _index_states[key]
+REQUIRED_INDEXES = required_index_names(INDEXES)
 
 
 async def get_transaction_state_db() -> TransactionStateDB | None:
@@ -186,21 +157,10 @@ class TransactionStateDB(BaseDB):
     @classmethod
     async def init(cls: type[TransactionStateDB], db_client: AsyncIOMotorClient) -> TransactionStateDB:
         db = cls(db_client=db_client)
-        # Index setup runs once per motor client (one per event loop and mongo uri), not per request.
-        # Note: operator-added indexes are dropped by setup_indexes at process start only.
-        state = _get_index_state(db_client)
-        if state.indexed or time.monotonic() < state.retry_after:
-            return db
-        if state.lock is None:
-            state.lock = asyncio.Lock()
-        async with state.lock:
-            if not state.indexed and time.monotonic() >= state.retry_after:
-                # exceptions propagate and are not cached; a False result (an index operation failed, already
-                # logged) is retried at most every INDEX_RETRY_INTERVAL seconds
-                if await db.setup_indexes(indexes=INDEXES):
-                    state.indexed = True
-                else:
-                    state.retry_after = time.monotonic() + INDEX_RETRY_INTERVAL
+        # Index setup runs once per motor client (one per event loop and mongo uri) and is rechecked periodically,
+        # not per request. Without the required indexes expired or colliding transactions could be used, so their
+        # failure fails the request (fail closed).
+        await ensure_indexes(db, indexes=INDEXES, required=REQUIRED_INDEXES)
         return db
 
     async def get_document_by_transaction_id(self: Self, transaction_id: str) -> Mapping[str, Any] | None:
