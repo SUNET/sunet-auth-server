@@ -50,10 +50,12 @@ class TestMotorClientCache(IsolatedAsyncioTestCase):
         assert first is second
 
     async def test_client_uses_configured_timeouts(self: Self) -> None:
-        with patch.dict(environ):
-            environ["mongo_server_selection_timeout"] = "PT1.5S"
-            environ["mongo_connect_timeout"] = "PT2.5S"
-            environ["mongo_socket_timeout"] = "PT3.5S"
+        timeouts = {
+            "mongo_server_selection_timeout": "PT1.5S",
+            "mongo_connect_timeout": "PT2.5S",
+            "mongo_socket_timeout": "PT3.5S",
+        }
+        with patch.dict(environ, timeouts):
             load_config.cache_clear()
             client = await get_motor_client()
         assert client is not None

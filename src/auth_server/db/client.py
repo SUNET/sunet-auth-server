@@ -406,7 +406,7 @@ def get_index_state(db: BaseDB, indexes: Mapping[str, Any]) -> IndexState:
 
 def _forget_client_index_states(client_id: int) -> None:
     _finalized_clients.discard(client_id)
-    for key in [key for key in list(_index_states) if key[0] == client_id]:
+    for key in [key for key in _index_states if key[0] == client_id]:
         _index_states.pop(key, None)
 
 
