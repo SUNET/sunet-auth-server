@@ -18,6 +18,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives.hashes import SHA256
 from jwcrypto import jwk, jws, jwt
 from jwcrypto.common import base64url_encode
+from pymongo.errors import DuplicateKeyError
 from starlette.testclient import TestClient
 from starlette.types import Message
 
@@ -66,6 +67,7 @@ from auth_server.tls_fed_auth import clear_tls_fed_metadata_cache
 from auth_server.utils import (
     SUPPORTED_HASH_ALGS,
     get_hash_by_name,
+    get_hex_uuid4,
     get_interaction_hash,
     get_signing_key,
     hash_with,
@@ -1848,6 +1850,186 @@ class TestAuthServer(TestCase):
         assert response.status_code == 200
         assert "<h1>Interaction finished</h1>" in response.text
 
+    def _interaction_config(self: Self) -> None:
+        self.config["auth_flows"] = json.dumps(["TestFlow"])
+        self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")
+        self.config["saml2_discovery_service_url"] = "https://disco.example.com/ds/"
+        self._update_app_config(config=self.config)
+
+    @staticmethod
+    def _colliding_user_codes(*user_codes: str) -> mock.Mock:
+        """get_hex_uuid4 replacement that returns user_codes for the first user code requests (length 8)"""
+        queued = list(user_codes)
+
+        def fake_get_hex_uuid4(length: int = 32) -> str:
+            if length == 8 and queued:
+                return queued.pop(0)
+            return get_hex_uuid4(length=length)
+
+        return mock.Mock(side_effect=fake_get_hex_uuid4)
+
+    def test_interaction_user_code_collision_is_retried(self: Self) -> None:
+        self._interaction_config()
+        grant_request = {
+            "access_token": {"flags": ["bearer"]},
+            "client": {"key": {"proof": "test"}},
+            "interact": {"start": ["user_code"]},
+        }
+        # an existing transaction holds the user code that will be generated first
+        response = self.client.post("/transaction", json=grant_request)
+        assert response.status_code == 200
+        taken_user_code = response.json()["interact"]["user_code"]
+
+        with (
+            patch("auth_server.flows.get_hex_uuid4", self._colliding_user_codes(taken_user_code, taken_user_code)),
+            self.assertLogs("auth_server.flows", level="WARNING") as logs,
+        ):
+            response = self.client.post("/transaction", json=grant_request)
+        assert response.status_code == 200
+        # the warning names the index key, not the duplicate value, which is another transaction's live user code
+        collision_logs = [line for line in logs.output if "collision" in line]
+        assert len(collision_logs) == 2
+        for line in collision_logs:
+            assert "user_code" in line
+            assert taken_user_code not in line
+        user_code = response.json()["interact"]["user_code"]
+        assert user_code != taken_user_code
+        assert self.transaction_states.count_documents({"user_code": taken_user_code}) == 1
+        doc = self.transaction_states.find_one({"user_code": user_code})
+        assert doc is not None
+        state = TransactionState(**doc)
+        assert state.grant_response.interact is not None
+        assert state.grant_response.interact.user_code == user_code
+        assert state.continue_reference is not None
+        assert response.json()["continue"]["uri"] == f"http://testserver/continue/{state.continue_reference}"
+        # the failed saves did not extend the lifetime of the transaction
+        expires_in = load_config().transaction_state_expires_in
+        assert abs((state.expires_at - state.created_at) - expires_in) <= timedelta(seconds=1)
+
+    def test_interaction_user_code_collisions_exhaust_retries(self: Self) -> None:
+        self._interaction_config()
+        grant_request = {
+            "access_token": {"flags": ["bearer"]},
+            "client": {"key": {"proof": "test"}},
+            "interact": {"start": ["user_code"]},
+        }
+        response = self.client.post("/transaction", json=grant_request)
+        assert response.status_code == 200
+        taken_user_code = response.json()["interact"]["user_code"]
+
+        with patch("auth_server.flows.get_hex_uuid4", self._colliding_user_codes(*[taken_user_code] * 3)):
+            response = self.client.post("/transaction", json=grant_request)
+        assert response.status_code == 500
+        assert response.json()["error"]["code"] == "request_denied"
+        assert self.transaction_states.count_documents({}) == 1
+
+    def test_interaction_other_duplicate_key_is_not_retried(self: Self) -> None:
+        # only a collision of the generated user code or interaction reference is worth generating them again
+        self._interaction_config()
+        grant_request = {
+            "access_token": {"flags": ["bearer"]},
+            "client": {"key": {"proof": "test"}},
+            "interact": {"start": ["user_code"]},
+        }
+        error = DuplicateKeyError(
+            "E11000 duplicate key error", code=11000, details={"keyPattern": {"transaction_id": 1}}
+        )
+        client = TestClient(self.app, raise_server_exceptions=False)
+        with (
+            patch("auth_server.db.transaction_state.TransactionStateDB.save", AsyncMock(side_effect=error)) as save,
+            patch("auth_server.flows.logger") as flows_logger,
+        ):
+            response = client.post("/transaction", json=grant_request)
+        assert response.status_code == 500
+        assert save.await_count == 1
+        for call in flows_logger.warning.call_args_list:
+            assert "collision" not in str(call)
+        for call in flows_logger.error.call_args_list:
+            assert "collided" not in str(call)
+
+    def test_interaction_expires_in_counts_days(self: Self) -> None:
+        self._interaction_config()
+        self.config["transaction_state_expires_in"] = "P2DT1H"
+        self._update_app_config(config=self.config)
+        grant_request = {
+            "access_token": {"flags": ["bearer"]},
+            "client": {"key": {"proof": "test"}},
+            "interact": {"start": ["user_code"]},
+        }
+        response = self.client.post("/transaction", json=grant_request)
+        assert response.status_code == 200
+        assert response.json()["interact"]["expires_in"] == 2 * 24 * 3600 + 3600
+
+    def test_continue_reference_is_full_length(self: Self) -> None:
+        self._interaction_config()
+        grant_request = {
+            "access_token": {"flags": ["bearer"]},
+            "client": {"key": {"proof": "test"}},
+            "interact": {"start": ["user_code"]},
+        }
+        response = self.client.post("/transaction", json=grant_request)
+        assert response.status_code == 200
+        continue_reference = response.json()["continue"]["uri"].removeprefix("http://testserver/continue/")
+        assert len(continue_reference) == 32
+        # the user code is typed by the user and stays short
+        assert len(response.json()["interact"]["user_code"]) == 8
+
+    def test_user_code_is_single_use(self: Self) -> None:
+        self._interaction_config()
+        grant_request = {
+            "access_token": {"flags": ["bearer"]},
+            "client": {"key": {"proof": "test"}},
+            "interact": {"start": ["user_code"]},
+        }
+        response = self.client.post("/transaction", json=grant_request)
+        user_code = response.json()["interact"]["user_code"]
+        response = self.client.post("/interaction/code", data={"user_code": user_code}, follow_redirects=False)
+        assert response.status_code == 303
+        response = self.client.get(response.headers["location"], follow_redirects=False)
+        assert response.status_code == 303
+        # the interaction is started, the code can not be used again
+        response = self.client.post("/interaction/code", data={"user_code": user_code}, follow_redirects=False)
+        assert response.status_code == 404
+
+    def _insert_duplicates(self: Self, **fields: str) -> None:
+        """Insert two transactions with the same references, as if the unique indexes were missing"""
+        for i in range(2):
+            self.transaction_states.insert_one({"transaction_id": f"duplicate-{i}", **fields})
+
+    def test_duplicate_user_code_gives_404(self: Self) -> None:
+        self._interaction_config()
+        self._insert_duplicates(user_code="abcd1234")
+        # the index setup would fail on the duplicates, skip it
+        with patch("auth_server.db.transaction_state.ensure_indexes", AsyncMock()):
+            response = self.client.post("/interaction/code", data={"user_code": "abcd1234"}, follow_redirects=False)
+        assert response.status_code == 404
+
+    def test_duplicate_continuation_references_give_404(self: Self) -> None:
+        self._interaction_config()
+        self._insert_duplicates(
+            continue_reference="dup-continue-reference",
+            interaction_reference="dup-interaction-reference",
+            continue_access_token="dup-token",
+        )
+        headers = {"Authorization": "GNAP dup-token"}
+        with patch("auth_server.db.transaction_state.ensure_indexes", AsyncMock()):
+            responses = [
+                self.client.post("/continue/dup-continue-reference", json={}, headers=headers),
+                self.client.post("/continue", json={"interact_ref": "dup-interaction-reference"}, headers=headers),
+                self.client.post("/continue", json={}, headers=headers),
+                self.client.delete("/continue/dup-continue-reference", headers=headers),
+            ]
+        for response in responses:
+            assert response.status_code == 404
+            assert response.json()["error"]["code"] == "invalid_continuation"
+
+    def test_duplicate_token_reference_gives_404(self: Self) -> None:
+        self._interaction_config()
+        self._insert_duplicates(token_reference="dup-token-reference")
+        with patch("auth_server.db.transaction_state.ensure_indexes", AsyncMock()):
+            response = self.client.delete("/token/dup-token-reference", headers={"Authorization": "GNAP token"})
+        assert response.status_code == 404
+
     def test_transaction_continue(self: Self) -> None:
         self.config["auth_flows"] = json.dumps(["TestFlow"])
         self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")
@@ -2636,6 +2818,19 @@ class TestAuthServer(TestCase):
         )
         assert query["hash"][0] == expected_hash
         assert query["interact_ref"][0] == transaction_state.interaction_reference
+
+    def test_interaction_finish_without_interaction_reference(self: Self) -> None:
+        transaction_id, _ = self._start_interaction(
+            finish={"method": "redirect", "uri": "https://client.example.com/callback", "nonce": "abc123"}
+        )
+        self._fake_saml_authentication(transaction_id=transaction_id)
+        # the migration removes interaction references that were shared with another transaction
+        self.mongo_db.conn["auth_server"]["transaction_states"].update_one(
+            {"transaction_id": transaction_id}, {"$unset": {"interaction_reference": ""}}
+        )
+        response = self._do_consent(transaction_id=transaction_id)
+        assert response.status_code == 400
+        assert self._get_transaction_state_by_id(transaction_id).flow_state is not FlowState.APPROVED
 
     def _start_interaction(self: Self, finish: dict[str, str]) -> tuple[str, str]:
         """start a redirect interaction, returns (transaction_id, as_nonce)"""

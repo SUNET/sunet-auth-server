@@ -11,6 +11,7 @@ from starlette.templating import Jinja2Templates
 
 from auth_server.config import load_config
 from auth_server.context import ContextRequest, ContextRequestRoute
+from auth_server.db.client import MultipleDocumentsReturned
 from auth_server.db.transaction_state import FlowState, TransactionState, get_transaction_state_db
 from auth_server.models.gnap import FinishInteractionMethod, HashMethod
 from auth_server.utils import get_hex_uuid4, get_interaction_hash, push_interaction_finish
@@ -58,6 +59,11 @@ async def redirect(request: ContextRequest, transaction_id: str) -> Response:
         if started_interaction:
             transaction_state.interaction_session_id = interaction_session_id
             transaction_state.interaction_csrf_token = interaction_csrf_token
+            # start_interaction removed the user code, it is single use
+            transaction_state.user_code = None
+            if transaction_state.grant_response.interact is not None:
+                transaction_state.grant_response.interact.user_code = None
+                transaction_state.grant_response.interact.user_code_uri = None
         else:
             # another request bound the transaction first, reload what it stored
             transaction_state = await transaction_db.get_state_by_transaction_id(transaction_id)
@@ -207,7 +213,12 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
         # TODO: show error in template
         return templates.TemplateResponse(request=request, name="user_code.jinja2", context={"request": request})
 
-    transaction_state = await transaction_db.get_state_by_user_code(user_code)
+    try:
+        transaction_state = await transaction_db.get_state_by_user_code(user_code)
+    except MultipleDocumentsReturned:
+        # the unique index should make this impossible, do not guess which transaction the user meant
+        logger.error("user code matches more than one transaction")
+        transaction_state = None
     if transaction_state is None:
         raise HTTPException(status_code=404, detail="transaction not found")
 
@@ -234,6 +245,12 @@ async def finish_interaction(
     if transaction_db is None:
         # if there is no database available no requests should get here
         raise HTTPException(status_code=400, detail="interaction not supported")
+
+    finish = transaction_state.grant_request.interact.finish if transaction_state.grant_request.interact else None
+    if finish is not None and not transaction_state.interaction_reference:
+        # the reference was removed because it was shared with another transaction (data from older versions)
+        logger.error(f"transaction {transaction_state.transaction_id} has no interaction reference, can not finish")
+        raise HTTPException(status_code=400, detail="interaction can not be finished")
 
     # the caller has set the flow state to the user's decision, persist it before notifying the client
     await transaction_db.save(state=transaction_state, expires_in=config.transaction_state_expires_in)

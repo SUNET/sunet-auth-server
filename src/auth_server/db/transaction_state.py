@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from abc import ABC
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -19,27 +20,38 @@ from auth_server.utils import get_hex_uuid4
 
 __author__ = "lundberg"
 
+logger = logging.getLogger(__name__)
+
 T = TypeVar("T", bound="TransactionState")
 
 # Indexes marked "required" are the ones the store can not run without: expired transactions are only discarded by
-# the TTL index (reads do not check expires_at) and the unique indexes prevent colliding references. The unique
-# reference indexes become effective after the partialFilterExpression fix. The token-reference and
-# continue-access-token indexes are for performance only, so a failure to set them up is logged and retried but does
-# not stop the store from being used.
+# the TTL index (reads do not check expires_at) and the unique indexes prevent colliding references. The
+# token-reference, continue-reference and continue-access-token indexes are for performance only, so a failure to set
+# them up is logged and retried but does not stop the store from being used.
+# setup_indexes compares index names only, so a changed definition needs a new name. The unique reference indexes were
+# renamed to -v2 when their partialFilterExpression was fixed (it filtered on a field that does not exist, so nothing
+# was indexed); the old names are dropped as unknown indexes on the first setup.
 INDEXES: dict[str, dict[str, Any]] = {
     "auto-discard": {"key": [("expires_at", 1)], "expireAfterSeconds": 0, "required": True},
     "unique-transaction-id": {"key": [("transaction_id", 1)], "unique": True, "required": True},
-    "unique-interaction-reference": {
+    "unique-interaction-reference-v2": {
         "key": [("interaction_reference", 1)],
         "unique": True,
-        "partialFilterExpression": {"external_id": {"$type": "string"}},
+        "partialFilterExpression": {"interaction_reference": {"$type": "string"}},
         "required": True,
     },
-    "unique-user-code": {
+    "unique-user-code-v2": {
         "key": [("user_code", 1)],
         "unique": True,
-        "partialFilterExpression": {"external_id": {"$type": "string"}},
+        "partialFilterExpression": {"user_code": {"$type": "string"}},
         "required": True,
+    },
+    # Not unique: transactions stored by older versions may share an 8 character continue reference, and a unique
+    # index could not be built over them. New references are 128 bit random values, and a lookup that matches more
+    # than one transaction is answered as not found.
+    "continue-reference": {
+        "key": [("continue_reference", 1)],
+        "partialFilterExpression": {"continue_reference": {"$type": "string"}},
     },
     "token-reference": {
         "key": [("token_reference", 1)],
@@ -52,6 +64,19 @@ INDEXES: dict[str, dict[str, Any]] = {
 }
 
 REQUIRED_INDEXES = required_index_names(INDEXES)
+
+# The unique index of each field that _migrate_unique_fields prepares the data for
+_UNIQUE_REFERENCE_INDEXES: dict[str, str] = {
+    "user_code": "unique-user-code-v2",
+    "interaction_reference": "unique-interaction-reference-v2",
+}
+
+# The user code and its copies in the stored grant response, removed together when the user code is no longer usable
+_USER_CODE_FIELDS: dict[str, str] = {
+    "user_code": "",
+    "grant_response.interact.user_code": "",
+    "grant_response.interact.user_code_uri": "",
+}
 
 
 async def get_transaction_state_db() -> TransactionStateDB | None:
@@ -160,8 +185,65 @@ class TransactionStateDB(BaseDB):
         # Index setup runs once per motor client (one per event loop and mongo uri) and is rechecked periodically,
         # not per request. Without the required indexes expired or colliding transactions could be used, so their
         # failure fails the request (fail closed).
-        await ensure_indexes(db, indexes=INDEXES, required=REQUIRED_INDEXES)
+        await ensure_indexes(db, indexes=INDEXES, required=REQUIRED_INDEXES, before_setup=db._migrate_unique_fields)
         return db
+
+    async def _migrate_unique_fields(self: Self) -> None:
+        """
+        Make documents stored by older versions fit the unique user code and interaction reference indexes.
+
+        Older versions kept the user code for the lifetime of a transaction and did not prevent duplicate values, so
+        the unique indexes could not be built over their documents. This runs before every index setup, also rechecks,
+        as older instances may still be writing (and dropping the indexes) during a rolling deploy. The work for a
+        field is only done when its unique index is missing, that is when the index is about to be built: while it
+        exists there can be no duplicates, and the duplicate search would scan every document holding the field.
+
+        - The user code is removed from transactions that are no longer waiting for an interaction to be started, as
+          it is single use (see start_interaction).
+        - A user code or interaction reference held by more than one transaction is removed from all of them. Such a
+          lookup is already answered as not found, so those transactions could not be continued with it anyway.
+
+        Only counts are logged, never the values, as they are live credentials.
+        """
+        existing = await self._coll.index_information()
+        missing = {field for field, index_name in _UNIQUE_REFERENCE_INDEXES.items() if index_name not in existing}
+        if not missing:
+            return
+        if "user_code" in missing:
+            await self._remove_used_user_codes()
+        for field in sorted(missing):
+            await self._remove_duplicates(field)
+
+    async def _remove_used_user_codes(self: Self) -> None:
+        res = await self._coll.update_many(
+            {
+                # matches the partial filter of the user code index so that the index can be used
+                "user_code": {"$type": "string"},
+                "$or": [
+                    {"flow_state": {"$ne": FlowState.PENDING.value}},
+                    {"interaction_session_id": {"$exists": True}},
+                ],
+            },
+            {"$unset": _USER_CODE_FIELDS},
+        )
+        if res.modified_count:
+            logger.warning(f"{self!s} removed the user code from {res.modified_count} started or finished transactions")
+
+    async def _remove_duplicates(self: Self, field: str) -> None:
+        pipeline: list[dict[str, Any]] = [
+            {"$match": {field: {"$type": "string"}}},
+            {"$group": {"_id": f"${field}", "count": {"$sum": 1}}},
+            {"$match": {"count": {"$gt": 1}}},
+        ]
+        duplicates = [doc["_id"] async for doc in self._coll.aggregate(pipeline)]
+        if not duplicates:
+            return
+        unset = _USER_CODE_FIELDS if field == "user_code" else {field: ""}
+        res = await self._coll.update_many({field: {"$in": duplicates}}, {"$unset": unset})
+        logger.warning(
+            f"{self!s} removed {field} from {res.modified_count} transactions sharing {len(duplicates)} "
+            f"duplicated values"
+        )
 
     async def get_document_by_transaction_id(self: Self, transaction_id: str) -> Mapping[str, Any] | None:
         return await self._get_document_by_attr("transaction_id", transaction_id)
@@ -199,6 +281,10 @@ class TransactionStateDB(BaseDB):
         The update is conditional on no other browser having started the interaction already, so that concurrent
         requests for the same transaction can not overwrite each other's binding. Returns True if this call started
         the interaction, False if another one got there first.
+
+        The user code is removed when the interaction is started, so that it is single use: once a browser is bound
+        the code is of no use to anyone else, and it does not stay in the user code index for the lifetime of a
+        finalized transaction.
         """
         # a missing interaction_session_id also matches None, which is what an untouched transaction looks like
         # as the state is stored with exclude_none
@@ -208,7 +294,9 @@ class TransactionStateDB(BaseDB):
                 "$set": {
                     "interaction_session_id": interaction_session_id,
                     "interaction_csrf_token": interaction_csrf_token,
-                }
+                },
+                # also the copies in the stored grant response
+                "$unset": _USER_CODE_FIELDS,
             },
         )
         return res.modified_count == 1

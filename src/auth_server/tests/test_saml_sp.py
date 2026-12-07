@@ -884,7 +884,8 @@ class TestSAMLSP(TestCase):
         assert self._mdq_lookup(source, xml) is not None
         entry = source._cache[self.test_idp]
         assert entry.refresh_at - time.monotonic() <= 600.0
-        assert entry.drop_at - entry.refresh_at <= MDQ_MAX_STALE_SECONDS
+        # tolerance: the difference of two large monotonic floats can exceed the cap by rounding error
+        assert entry.drop_at - entry.refresh_at <= MDQ_MAX_STALE_SECONDS + 1e-6
         # validUntil nearer than the ttl wins
         source = self._mdq_sp_config(
             {"url": "http://mdq.example.com", "freshness_period": "PT10M"}

@@ -350,7 +350,9 @@ INDEX_RETRY_INTERVAL = 60.0  # seconds before a setup that reported failed optio
 # seconds before a setup that raised (e.g. Mongo unavailable) or failed a required index is retried, short as the
 # store is unusable meanwhile and the cause is often transient (e.g. a replica set step-down)
 INDEX_ERROR_RETRY_INTERVAL = 5.0
-INDEX_RECHECK_INTERVAL = 600.0  # seconds before a successful setup is run again, to recreate dropped indexes
+# seconds before a successful setup is run again, to recreate dropped indexes: short, so that required indexes dropped
+# by an old instance during a rolling deploy are recreated within a minute
+INDEX_RECHECK_INTERVAL = 60.0
 
 
 class MongoUnavailable(AutoReconnect):
