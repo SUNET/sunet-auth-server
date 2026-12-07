@@ -54,7 +54,8 @@ class ProofNonceDB(BaseDB):
         ttl_ms = int(ttl.total_seconds() * 1000)
 
         async def migrate_nonces() -> None:
-            # runs until the first successful setup, see ensure_indexes
+            # runs before every setup, also rechecks, see ensure_indexes: during a rolling deploy instances running
+            # older code may still write nonces without expires_at
             # leftovers from before nonces were scoped by key fingerprint would all collide in the unique index
             await db._coll.delete_many({"key_fingerprint": {"$exists": False}})
             # nonces stored before expires_at was added would never be removed by the TTL index

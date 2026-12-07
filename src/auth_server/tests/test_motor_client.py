@@ -59,7 +59,15 @@ class TestMotorClientCache(IsolatedAsyncioTestCase):
         assert client is not None
         assert client.options.server_selection_timeout == 1.5
         assert client.options.pool_options.connect_timeout == 2.5
-        assert client.options.pool_options.socket_timeout == 3.5
+        # no socket timeout, it would cut off long index builds and migrations
+        assert client.options.pool_options.socket_timeout is None
+
+    async def test_client_has_no_socket_timeout(self: Self) -> None:
+        with patch("auth_server.db.client.AsyncIOMotorClient") as mock_client:
+            await get_motor_client()
+        kwargs = mock_client.call_args.kwargs
+        assert "socketTimeoutMS" not in kwargs
+        assert set(kwargs) == {"tz_aware", "serverSelectionTimeoutMS", "connectTimeoutMS"}
 
     async def test_different_loops_different_clients(self: Self) -> None:
         first = await get_motor_client()

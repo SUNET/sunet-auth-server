@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import time
+from collections.abc import Collection
 from contextlib import AbstractContextManager
 from datetime import timedelta
 from typing import Any, Self
@@ -18,6 +19,7 @@ from auth_server.db.client import (
     INDEX_RECHECK_INTERVAL,
     INDEX_RETRY_INTERVAL,
     BaseDB,
+    IndexSetupError,
     IndexState,
     MongoUnavailable,
     MultipleDocumentsReturned,
@@ -181,6 +183,47 @@ class TestBaseDB(IsolatedAsyncioTestCase):
         ):
             assert await self.base_db.setup_indexes({}) == {"stale"}
 
+    async def test_setup_indexes_create_exception_keeps_failed_names(self: Self) -> None:
+        indexes = {
+            "first": {"key": [("unique_key", 1)]},
+            "second": {"key": [("key", 1)]},
+            "third": {"key": [("other", 1)]},
+        }
+        cause = AutoReconnect("connection reset")
+        mock_create = AsyncMock(side_effect=[OperationFailure("index build failed"), cause])
+        with (
+            patch("motor.motor_asyncio.AsyncIOMotorCollection.create_index", mock_create),
+            pytest.raises(IndexSetupError) as exc_info,
+        ):
+            await self.base_db.setup_indexes(indexes)
+        # first failed, second raised and third was not reached
+        assert exc_info.value.failed == {"first", "second", "third"}
+        assert exc_info.value.__cause__ is cause
+        assert exc_info.value.connectivity is True
+        assert mock_create.call_count == 2
+        assert exc_info.value.drops_completed is True
+
+    async def test_setup_indexes_drop_exception_marks_missing_indexes_failed(self: Self) -> None:
+        await self.base_db._coll.create_index([("key", 1)], name="stale")
+        await self.base_db._coll.create_index([("unique_key", 1)], name="present")
+        indexes = {
+            "present": {"key": [("unique_key", 1)]},
+            "missing": {"key": [("other", 1)]},
+        }
+        with (
+            patch(
+                "motor.motor_asyncio.AsyncIOMotorCollection.drop_index",
+                AsyncMock(side_effect=KeyError("boom")),
+            ),
+            pytest.raises(IndexSetupError) as exc_info,
+        ):
+            await self.base_db.setup_indexes(indexes)
+        # the stale index whose drop raised is not counted, the index not yet created is
+        assert exc_info.value.failed == {"missing"}
+        assert isinstance(exc_info.value.__cause__, KeyError)
+        assert exc_info.value.connectivity is False
+        assert exc_info.value.drops_completed is False
+
     async def test_setup_indexes_without_drop_unknown_keeps_unknown_index(self: Self) -> None:
         await self.base_db._coll.create_index([("key", 1)], name="unknown")
         indexes = {"unique-unique_key": {"key": [("unique_key", 1)], "unique": True}}
@@ -188,6 +231,15 @@ class TestBaseDB(IsolatedAsyncioTestCase):
         current = await self.base_db._coll.index_information()
         assert "unknown" in current
         assert "unique-unique_key" in current
+
+    async def test_setup_indexes_drops_named_indexes_without_drop_unknown(self: Self) -> None:
+        await self.base_db._coll.create_index([("key", 1)], name="stale")
+        await self.base_db._coll.create_index([("unique_key", 1)], name="unknown")
+        # names that do not exist are skipped
+        assert await self.base_db.setup_indexes({}, drop_unknown=False, drop={"stale", "absent"}) == set()
+        current = await self.base_db._coll.index_information()
+        assert "stale" not in current
+        assert "unknown" in current
 
     async def test_setup_indexes_does_not_pass_required_marker(self: Self) -> None:
         mock_create = AsyncMock()
@@ -414,13 +466,15 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
                 await TransactionStateDB.init(db_client=self.db_client)
             assert mock_setup.call_count == 1
             assert self._state().indexed is False
+            # a required failure is retried after the short error back-off, not INDEX_RETRY_INTERVAL
+            assert self._state().next_setup_at == now + INDEX_ERROR_RETRY_INTERVAL
             # within the back-off no new attempt is made, and no usable db is returned
-            with _frozen_time(now + INDEX_RETRY_INTERVAL - 1), pytest.raises(RuntimeError):
+            with _frozen_time(now + INDEX_ERROR_RETRY_INTERVAL - 1), pytest.raises(RuntimeError):
                 await TransactionStateDB.init(db_client=self.db_client)
             assert mock_setup.call_count == 1
             assert self._state().indexed is False
             # after the back-off it retries and, as create_index now works, becomes indexed
-            with _frozen_time(now + INDEX_RETRY_INTERVAL + 1):
+            with _frozen_time(now + INDEX_ERROR_RETRY_INTERVAL):
                 db = await TransactionStateDB.init(db_client=self.db_client)
                 assert mock_setup.call_count == 2
                 state = self._state()
@@ -438,8 +492,10 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
         # a failed drop of a stale index is not required either
         optional_failures = {"token-reference", "continue-access-token", "stale-index"}
 
-        async def optional_fails(self_: BaseDB, indexes: dict[str, Any], drop_unknown: bool = True) -> set[str]:
-            return await original(self_, indexes, drop_unknown) | optional_failures
+        async def optional_fails(
+            self_: BaseDB, indexes: dict[str, Any], drop_unknown: bool = True, drop: Collection[str] | None = None
+        ) -> set[str]:
+            return await original(self_, indexes, drop_unknown, drop) | optional_failures
 
         now = time.monotonic()
         with patch.object(BaseDB, "setup_indexes", autospec=True, side_effect=optional_fails) as mock_setup:
@@ -448,6 +504,11 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
             state = self._state()
             assert state.indexed is False
             assert state.required_failed == frozenset()
+            # optional failures keep the long back-off
+            assert state.next_setup_at == now + INDEX_RETRY_INTERVAL
+            with _frozen_time(now + INDEX_ERROR_RETRY_INTERVAL + 1):
+                assert await TransactionStateDB.init(db_client=self.db_client) is not None
+            assert mock_setup.call_count == 1
             # within the back-off the db is returned without a new attempt
             with _frozen_time(now + INDEX_RETRY_INTERVAL - 1):
                 assert await TransactionStateDB.init(db_client=self.db_client) is not None
@@ -464,12 +525,14 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
         original = BaseDB.setup_indexes
         calls = 0
 
-        async def flaky(self_: BaseDB, indexes: dict[str, Any], drop_unknown: bool = True) -> set[str]:
+        async def flaky(
+            self_: BaseDB, indexes: dict[str, Any], drop_unknown: bool = True, drop: Collection[str] | None = None
+        ) -> set[str]:
             nonlocal calls
             calls += 1
             if calls == 1:
                 raise ServerSelectionTimeoutError("mongo down")
-            return await original(self_, indexes, drop_unknown)
+            return await original(self_, indexes, drop_unknown, drop)
 
         now = time.monotonic()
         with patch.object(BaseDB, "setup_indexes", flaky):
@@ -496,7 +559,9 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
     async def test_setup_exception_fails_lock_waiters_without_retry(self: Self) -> None:
         calls = 0
 
-        async def slow_failure(self_: BaseDB, indexes: dict[str, Any], drop_unknown: bool = True) -> set[str]:
+        async def slow_failure(
+            self_: BaseDB, indexes: dict[str, Any], drop_unknown: bool = True, drop: Collection[str] | None = None
+        ) -> set[str]:
             nonlocal calls
             calls += 1
             await asyncio.sleep(0.1)
@@ -514,7 +579,9 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
     async def test_required_failure_fails_lock_waiters_without_retry(self: Self) -> None:
         calls = 0
 
-        async def slow_failure(self_: BaseDB, indexes: dict[str, Any], drop_unknown: bool = True) -> set[str]:
+        async def slow_failure(
+            self_: BaseDB, indexes: dict[str, Any], drop_unknown: bool = True, drop: Collection[str] | None = None
+        ) -> set[str]:
             nonlocal calls
             calls += 1
             await asyncio.sleep(0.1)
@@ -584,6 +651,132 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
                 await TransactionStateDB.init(db_client=self.db_client)
             assert [call.kwargs["drop_unknown"] for call in mock_setup.call_args_list] == [True, True]
 
+    async def _setup_with_failed_stale_drop(self: Self, now: float) -> TransactionStateDB:
+        """Run the first setup with a stale index whose drop fails, and check that the store is served"""
+        db = TransactionStateDB(db_client=self.db_client)
+        await db._coll.create_index([("flow_name", 1)], name="stale")
+        with (
+            _frozen_time(now),
+            patch(
+                "motor.motor_asyncio.AsyncIOMotorCollection.drop_index",
+                AsyncMock(side_effect=OperationFailure("not authorized", code=13)),
+            ),
+        ):
+            assert await TransactionStateDB.init(db_client=self.db_client) is not None
+        state = self._state()
+        assert state.last_good is True
+        assert state.drops_done is True
+        assert state.pending_drops == frozenset({"stale"})
+        assert state.next_setup_at == now + INDEX_RETRY_INTERVAL
+        assert "stale" in await db._coll.index_information()
+        return db
+
+    async def test_failed_stale_drop_is_retried(self: Self) -> None:
+        original = BaseDB.setup_indexes
+        now = time.monotonic()
+        db = await self._setup_with_failed_stale_drop(now)
+        # e.g. an index of another instance during a rolling deploy, created after the first setup
+        await db._coll.create_index([("grant_request.client.key", 1)], name="unrelated")
+        with patch.object(BaseDB, "setup_indexes", autospec=True, side_effect=original) as mock_setup:
+            with _frozen_time(now + INDEX_RETRY_INTERVAL - 1):
+                assert await TransactionStateDB.init(db_client=self.db_client) is not None
+            assert mock_setup.call_count == 0
+            retry_at = now + INDEX_RETRY_INTERVAL + 1
+            with _frozen_time(retry_at):
+                assert await TransactionStateDB.init(db_client=self.db_client) is not None
+            assert mock_setup.call_count == 1
+            # only the failed drop is retried, unknown indexes are not dropped
+            assert mock_setup.call_args.kwargs["drop_unknown"] is False
+            assert mock_setup.call_args.kwargs["drop"] == frozenset({"stale"})
+        current = await db._coll.index_information()
+        assert "stale" not in current
+        assert "unrelated" in current
+        state = self._state()
+        assert state.pending_drops == frozenset()
+        assert state.indexed is True
+        assert state.next_setup_at == retry_at + INDEX_RECHECK_INTERVAL
+
+    async def test_failed_stale_drop_retry_index_not_found_is_dropped(self: Self) -> None:
+        now = time.monotonic()
+        await self._setup_with_failed_stale_drop(now)
+        # e.g. another instance dropped it between index_information and drop_index
+        with (
+            _frozen_time(now + INDEX_RETRY_INTERVAL + 1),
+            patch(
+                "motor.motor_asyncio.AsyncIOMotorCollection.drop_index",
+                AsyncMock(side_effect=OperationFailure("index not found", code=INDEX_NOT_FOUND_ERROR_CODE)),
+            ) as mock_drop,
+        ):
+            assert await TransactionStateDB.init(db_client=self.db_client) is not None
+        assert mock_drop.call_count == 1
+        state = self._state()
+        assert state.pending_drops == frozenset()
+        assert state.indexed is True
+
+    async def test_failed_stale_drop_retry_failing_again_stays_pending(self: Self) -> None:
+        now = time.monotonic()
+        await self._setup_with_failed_stale_drop(now)
+        retry_at = now + INDEX_RETRY_INTERVAL + 1
+        with (
+            _frozen_time(retry_at),
+            patch(
+                "motor.motor_asyncio.AsyncIOMotorCollection.drop_index",
+                AsyncMock(side_effect=OperationFailure("not authorized", code=13)),
+            ),
+        ):
+            assert await TransactionStateDB.init(db_client=self.db_client) is not None
+        state = self._state()
+        assert state.pending_drops == frozenset({"stale"})
+        assert state.next_setup_at == retry_at + INDEX_RETRY_INTERVAL
+
+    async def test_drop_exception_in_first_setup_drops_unknown_on_retry(self: Self) -> None:
+        original = BaseDB.setup_indexes
+        now = time.monotonic()
+        db = TransactionStateDB(db_client=self.db_client)
+        await db._coll.create_index([("flow_name", 1)], name="stale")
+        with patch.object(BaseDB, "setup_indexes", autospec=True, side_effect=original) as mock_setup:
+            with (
+                _frozen_time(now),
+                patch(
+                    "motor.motor_asyncio.AsyncIOMotorCollection.drop_index",
+                    AsyncMock(side_effect=AutoReconnect("connection reset")),
+                ),
+                pytest.raises(AutoReconnect),
+            ):
+                await TransactionStateDB.init(db_client=self.db_client)
+            assert self._state().drops_done is False
+            with _frozen_time(now + INDEX_ERROR_RETRY_INTERVAL + 1):
+                assert await TransactionStateDB.init(db_client=self.db_client) is not None
+            assert [call.kwargs["drop_unknown"] for call in mock_setup.call_args_list] == [True, True]
+        assert "stale" not in await db._coll.index_information()
+        state = self._state()
+        assert state.drops_done is True
+        assert state.pending_drops == frozenset()
+
+    async def test_create_exception_after_drops_does_not_drop_unknown_on_retry(self: Self) -> None:
+        original = BaseDB.setup_indexes
+        now = time.monotonic()
+        db = TransactionStateDB(db_client=self.db_client)
+        await db._coll.create_index([("flow_name", 1)], name="stale")
+        with patch.object(BaseDB, "setup_indexes", autospec=True, side_effect=original) as mock_setup:
+            with (
+                _frozen_time(now),
+                patch(
+                    "motor.motor_asyncio.AsyncIOMotorCollection.create_index",
+                    AsyncMock(side_effect=AutoReconnect("connection reset")),
+                ),
+                pytest.raises(AutoReconnect),
+            ):
+                await TransactionStateDB.init(db_client=self.db_client)
+            # the drop loop completed before the create raised
+            assert "stale" not in await db._coll.index_information()
+            state = self._state()
+            assert state.drops_done is True
+            assert state.pending_drops == frozenset()
+            with _frozen_time(now + INDEX_ERROR_RETRY_INTERVAL + 1):
+                assert await TransactionStateDB.init(db_client=self.db_client) is not None
+            assert [call.kwargs["drop_unknown"] for call in mock_setup.call_args_list] == [True, False]
+
     async def test_non_connectivity_setup_error_replays_as_runtime_error(self: Self) -> None:
         for error in (OperationFailure("not authorized", code=13), KeyError("key")):
             clear_index_states()
@@ -636,6 +829,26 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
             await TransactionStateDB.init(db_client=self.db_client)
         assert self._state().indexed is False
 
+    async def test_required_failure_from_setup_exception_retries_after_error_interval(self: Self) -> None:
+        # an IndexSetupError with a required index in failed, e.g. a replica set step-down during the create
+        error = IndexSetupError("creating index auto-discard failed", failed={"auto-discard"}, drops_completed=True)
+        error.__cause__ = OperationFailure("not primary")
+        now = time.monotonic()
+        mock_setup = AsyncMock(side_effect=error)
+        with patch.object(BaseDB, "setup_indexes", mock_setup):
+            with _frozen_time(now), pytest.raises(OperationFailure):
+                await TransactionStateDB.init(db_client=self.db_client)
+            assert self._state().required_failed == frozenset({"auto-discard"})
+            with _frozen_time(now + INDEX_ERROR_RETRY_INTERVAL - 1), pytest.raises(RuntimeError, match="auto-discard"):
+                await TransactionStateDB.init(db_client=self.db_client)
+            assert mock_setup.call_count == 1
+            mock_setup.side_effect = None
+            mock_setup.return_value = set()
+            with _frozen_time(now + INDEX_ERROR_RETRY_INTERVAL):
+                assert await TransactionStateDB.init(db_client=self.db_client) is not None
+            assert mock_setup.call_count == 2
+        assert self._state().last_good is True
+
     async def test_recheck_exception_keeps_good_store(self: Self) -> None:
         original = BaseDB.setup_indexes
         now = time.monotonic()
@@ -682,6 +895,115 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
         assert state.last_good is True
         assert state.indexed is False
 
+    async def _recheck_with_create_errors(
+        self: Self, now: float, errors: dict[str, Exception]
+    ) -> tuple[float, AsyncMock, Exception | None]:
+        """
+        Set up the indexes, drop the indexes in errors and run a recheck where creating them raises those errors.
+
+        :return: the recheck time, the create_index mock and the exception raised by the recheck, if any
+        """
+        db = TransactionStateDB(db_client=self.db_client)
+        with _frozen_time(now):
+            await TransactionStateDB.init(db_client=self.db_client)
+        for name in errors:
+            await db._coll.drop_index(name)
+        recheck_at = now + INDEX_RECHECK_INTERVAL + 1
+
+        async def create_index(key: list[tuple[str, int]], name: str, **kwargs: Any) -> str:
+            raise errors[name]
+
+        mock_create = AsyncMock(side_effect=create_index)
+        raised: Exception | None = None
+        with _frozen_time(recheck_at), patch("motor.motor_asyncio.AsyncIOMotorCollection.create_index", mock_create):
+            try:
+                await TransactionStateDB.init(db_client=self.db_client)
+            except Exception as e:
+                raised = e
+        return recheck_at, mock_create, raised
+
+    async def test_recheck_required_failure_then_exception_fails_closed(self: Self) -> None:
+        now = time.monotonic()
+        errors: dict[str, Exception] = {
+            "auto-discard": OperationFailure("index build failed"),
+            "token-reference": AutoReconnect("connection reset"),
+        }
+        recheck_at, mock_create, raised = await self._recheck_with_create_errors(now, errors)
+        # the caller gets the original connectivity error, so it is still mapped to 503
+        assert type(raised) is AutoReconnect
+        assert mock_create.call_count == 2
+        state = self._state()
+        assert state.last_good is False
+        assert state.indexed is False
+        assert state.required_failed == frozenset({"auto-discard"})
+        assert state.error_is_connectivity is True
+        # within the error back-off callers fail without touching mongo
+        with (
+            _frozen_time(recheck_at + INDEX_ERROR_RETRY_INTERVAL - 1),
+            pytest.raises(MongoUnavailable, match="auto-discard"),
+        ):
+            await TransactionStateDB.init(db_client=self.db_client)
+        assert mock_create.call_count == 2
+        # after the back-off the recheck is retried and the store is good again
+        with _frozen_time(recheck_at + INDEX_ERROR_RETRY_INTERVAL + 1):
+            assert await TransactionStateDB.init(db_client=self.db_client) is not None
+        state = self._state()
+        assert state.last_good is True
+        assert state.indexed is True
+        assert state.error is None
+        assert state.required_failed == frozenset()
+
+    async def test_recheck_optional_failure_then_exception_keeps_good_store(self: Self) -> None:
+        now = time.monotonic()
+        errors: dict[str, Exception] = {
+            "token-reference": OperationFailure("index build failed"),
+            "continue-access-token": AutoReconnect("connection reset"),
+        }
+        recheck_at, mock_create, raised = await self._recheck_with_create_errors(now, errors)
+        assert raised is None
+        assert mock_create.call_count == 2
+        state = self._state()
+        assert state.last_good is True
+        assert state.indexed is False
+        assert state.error is None
+        with _frozen_time(recheck_at + INDEX_ERROR_RETRY_INTERVAL - 1):
+            assert await TransactionStateDB.init(db_client=self.db_client) is not None
+        assert mock_create.call_count == 2
+
+    async def test_recheck_exception_with_required_index_missing_fails_closed(self: Self) -> None:
+        now = time.monotonic()
+        # creating auto-discard raises, unique-transaction-id is never reached and stays missing
+        errors: dict[str, Exception] = {
+            "auto-discard": AutoReconnect("connection reset"),
+            "unique-transaction-id": OperationFailure("not reached"),
+        }
+        recheck_at, mock_create, raised = await self._recheck_with_create_errors(now, errors)
+        assert type(raised) is AutoReconnect
+        assert mock_create.call_count == 1
+        state = self._state()
+        assert state.last_good is False
+        assert state.required_failed == frozenset({"auto-discard", "unique-transaction-id"})
+        with (
+            _frozen_time(recheck_at + INDEX_ERROR_RETRY_INTERVAL - 1),
+            pytest.raises(MongoUnavailable, match="unique-transaction-id"),
+        ):
+            await TransactionStateDB.init(db_client=self.db_client)
+
+    async def test_recheck_non_connectivity_exception_with_required_failure_raises_runtime_error(
+        self: Self,
+    ) -> None:
+        now = time.monotonic()
+        errors: dict[str, Exception] = {"auto-discard": KeyError("boom")}
+        recheck_at, _, raised = await self._recheck_with_create_errors(now, errors)
+        assert type(raised) is KeyError
+        assert self._state().error_is_connectivity is False
+        with (
+            _frozen_time(recheck_at + INDEX_ERROR_RETRY_INTERVAL - 1),
+            pytest.raises(RuntimeError, match="auto-discard") as exc_info,
+        ):
+            await TransactionStateDB.init(db_client=self.db_client)
+        assert not isinstance(exc_info.value, AutoReconnect)
+
     async def test_slow_recheck_does_not_block_callers(self: Self) -> None:
         now = time.monotonic()
         with _frozen_time(now):
@@ -690,7 +1012,9 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
         started = asyncio.Event()
         calls = 0
 
-        async def slow_recheck(self_: BaseDB, indexes: dict[str, Any], drop_unknown: bool = True) -> set[str]:
+        async def slow_recheck(
+            self_: BaseDB, indexes: dict[str, Any], drop_unknown: bool = True, drop: Collection[str] | None = None
+        ) -> set[str]:
             nonlocal calls
             calls += 1
             started.set()
@@ -784,14 +1108,14 @@ class TestProofNonceDBIndexSetup(IsolatedAsyncioTestCase):
                 await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
             assert mock_setup.call_count == 1
             assert mock_delete.call_count == 1
-            # within the back-off it fails again, without cleanup or setup
-            with _frozen_time(now + INDEX_RETRY_INTERVAL - 1), pytest.raises(RuntimeError):
+            # within the error back-off it fails again, without cleanup or setup
+            with _frozen_time(now + INDEX_ERROR_RETRY_INTERVAL - 1), pytest.raises(RuntimeError):
                 await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
             assert mock_setup.call_count == 1
             assert mock_delete.call_count == 1
             # after the back-off both run again
             mock_setup.return_value = set()
-            with _frozen_time(now + INDEX_RETRY_INTERVAL + 1):
+            with _frozen_time(now + INDEX_ERROR_RETRY_INTERVAL):
                 await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
             assert mock_setup.call_count == 2
             assert mock_delete.call_count == 2
@@ -806,7 +1130,7 @@ class TestProofNonceDBIndexSetup(IsolatedAsyncioTestCase):
             await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=120))
             assert mock_delete.call_count == 1
 
-    async def test_cleanup_runs_only_until_first_good_setup(self: Self) -> None:
+    async def test_cleanup_runs_on_every_setup(self: Self) -> None:
         original = BaseDB.setup_indexes
         now = time.monotonic()
         mock_delete = AsyncMock()
@@ -829,11 +1153,56 @@ class TestProofNonceDBIndexSetup(IsolatedAsyncioTestCase):
             with _frozen_time(first_good_at):
                 await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
             assert mock_delete.call_count == 2
-            # a recheck does not run the cleanup
+            # a recheck runs the cleanup again
             with _frozen_time(first_good_at + INDEX_RECHECK_INTERVAL + 1):
                 await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
             assert mock_setup.call_count == 2
-            assert mock_delete.call_count == 2
+            assert mock_delete.call_count == 3
+
+    async def test_backfill_runs_on_recheck(self: Self) -> None:
+        now = time.monotonic()
+        with _frozen_time(now):
+            db = await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+        # an instance running older code writes a nonce without expires_at after the first good setup
+        created_at = utc_now().replace(microsecond=0)
+        await db._coll.insert_one({"key_fingerprint": "fp", "nonce": "legacy", "created_at": created_at})
+        with _frozen_time(now + INDEX_RECHECK_INTERVAL - 1):
+            await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+        doc = await db._coll.find_one({"nonce": "legacy"})
+        assert doc is not None
+        assert "expires_at" not in doc
+        with _frozen_time(now + INDEX_RECHECK_INTERVAL + 1):
+            await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+        doc = await db._coll.find_one({"nonce": "legacy"})
+        assert doc is not None
+        assert doc["expires_at"] == created_at + timedelta(seconds=60)
+
+    async def test_failing_backfill_on_recheck_keeps_good_store(self: Self) -> None:
+        now = time.monotonic()
+        with _frozen_time(now):
+            await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+        recheck_at = now + INDEX_RECHECK_INTERVAL + 1
+        mock_update = AsyncMock(side_effect=ServerSelectionTimeoutError("down"))
+        with patch("motor.motor_asyncio.AsyncIOMotorCollection.update_many", mock_update):
+            with _frozen_time(recheck_at):
+                assert await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60)) is not None
+            assert mock_update.call_count == 1
+            with _frozen_time(recheck_at + INDEX_ERROR_RETRY_INTERVAL - 1):
+                assert await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60)) is not None
+            assert mock_update.call_count == 1
+        state = get_index_state(ProofNonceDB(db_client=self.db_client, ttl=timedelta(seconds=60)), INDEXES_PROOF_NONCE)
+        assert state.last_good is True
+        assert state.next_setup_at == recheck_at + INDEX_ERROR_RETRY_INTERVAL
+
+    async def test_failing_backfill_before_first_good_setup_is_a_setup_error(self: Self) -> None:
+        now = time.monotonic()
+        mock_update = AsyncMock(side_effect=ServerSelectionTimeoutError("down"))
+        with patch("motor.motor_asyncio.AsyncIOMotorCollection.update_many", mock_update):
+            with _frozen_time(now), pytest.raises(ServerSelectionTimeoutError):
+                await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+            with _frozen_time(now + 1), pytest.raises(MongoUnavailable, match="proof_nonces"):
+                await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+            assert mock_update.call_count == 1
 
     async def test_failing_cleanup_is_a_setup_error(self: Self) -> None:
         now = time.monotonic()
