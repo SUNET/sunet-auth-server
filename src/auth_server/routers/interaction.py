@@ -124,7 +124,17 @@ def _interaction_session_matches(request: ContextRequest, transaction_state: Tra
     return compare_digest(interaction_session_id, transaction_state.interaction_session_id)
 
 
-@interaction_router.post("/consent/{transaction_id}")
+@interaction_router.post(
+    "/consent/{transaction_id}",
+    responses={
+        400: {
+            "description": "Interaction not supported, wrong transaction state, user not authenticated or the "
+            "interaction can not be finished"
+        },
+        403: {"description": "Interaction started in another browser or consent could not be verified"},
+        404: {"description": "Transaction not found"},
+    },
+)
 async def consent(
     request: ContextRequest,
     transaction_id: str,
