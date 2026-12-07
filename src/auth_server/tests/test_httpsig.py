@@ -1179,12 +1179,17 @@ class TestProofNonceDB(IsolatedAsyncioTestCase):
 
     async def test_indexes(self: Self) -> None:
         await ProofNonceDB.init(db_client=self.client, ttl=timedelta(minutes=6))
-        # a changed ttl replaces the ttl index
+        # the ttl is stored per nonce, a changed ttl does not change the ttl index
         db = await ProofNonceDB.init(db_client=self.client, ttl=timedelta(minutes=7))
         indexes = await db._coll.index_information()
         ttl_indexes = {name: info for name, info in indexes.items() if "expireAfterSeconds" in info}
-        assert len(ttl_indexes) == 1
-        assert next(iter(ttl_indexes.values()))["expireAfterSeconds"] == 420
+        assert list(ttl_indexes) == ["auto-discard-expires-at"]
+        assert ttl_indexes["auto-discard-expires-at"]["expireAfterSeconds"] == 0
+        assert ttl_indexes["auto-discard-expires-at"]["key"] == [("expires_at", 1)]
+        assert await db.check_and_store(key_fingerprint="key", nonce="n1") is True
+        doc = await db._coll.find_one({"nonce": "n1"})
+        assert doc is not None
+        assert doc["expires_at"] == doc["created_at"] + timedelta(minutes=7)
         unique = [info for info in indexes.values() if info.get("unique")]
         assert [info["key"] for info in unique] == [[("key_fingerprint", 1), ("nonce", 1)]]
 

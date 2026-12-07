@@ -9,7 +9,7 @@ from typing import Any, Self, TypeVar
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
 
-from auth_server.db.client import BaseDB, get_motor_client
+from auth_server.db.client import BaseDB, ensure_indexes, get_motor_client, required_index_names
 from auth_server.mdq import MDQData
 from auth_server.models.gnap import Access, GrantRequest, GrantResponse, Key, SubjectRequest
 from auth_server.saml2 import SessionInfo
@@ -20,6 +20,38 @@ from auth_server.utils import get_hex_uuid4
 __author__ = "lundberg"
 
 T = TypeVar("T", bound="TransactionState")
+
+# Indexes marked "required" are the ones the store can not run without: expired transactions are only discarded by
+# the TTL index (reads do not check expires_at) and the unique indexes prevent colliding references. The unique
+# reference indexes become effective after the partialFilterExpression fix. The token-reference and
+# continue-access-token indexes are for performance only, so a failure to set them up is logged and retried but does
+# not stop the store from being used.
+INDEXES: dict[str, dict[str, Any]] = {
+    "auto-discard": {"key": [("expires_at", 1)], "expireAfterSeconds": 0, "required": True},
+    "unique-transaction-id": {"key": [("transaction_id", 1)], "unique": True, "required": True},
+    "unique-interaction-reference": {
+        "key": [("interaction_reference", 1)],
+        "unique": True,
+        "partialFilterExpression": {"external_id": {"$type": "string"}},
+        "required": True,
+    },
+    "unique-user-code": {
+        "key": [("user_code", 1)],
+        "unique": True,
+        "partialFilterExpression": {"external_id": {"$type": "string"}},
+        "required": True,
+    },
+    "token-reference": {
+        "key": [("token_reference", 1)],
+        "partialFilterExpression": {"token_reference": {"$type": "string"}},
+    },
+    "continue-access-token": {
+        "key": [("continue_access_token", 1)],
+        "partialFilterExpression": {"continue_access_token": {"$type": "string"}},
+    },
+}
+
+REQUIRED_INDEXES = required_index_names(INDEXES)
 
 
 async def get_transaction_state_db() -> TransactionStateDB | None:
@@ -125,29 +157,10 @@ class TransactionStateDB(BaseDB):
     @classmethod
     async def init(cls: type[TransactionStateDB], db_client: AsyncIOMotorClient) -> TransactionStateDB:
         db = cls(db_client=db_client)
-        indexes = {
-            "auto-discard": {"key": [("expires_at", 1)], "expireAfterSeconds": 0},
-            "unique-transaction-id": {"key": [("transaction_id", 1)], "unique": True},
-            "unique-interaction-reference": {
-                "key": [("interaction_reference", 1)],
-                "unique": True,
-                "partialFilterExpression": {"external_id": {"$type": "string"}},
-            },
-            "unique-user-code": {
-                "key": [("user_code", 1)],
-                "unique": True,
-                "partialFilterExpression": {"external_id": {"$type": "string"}},
-            },
-        }
-        indexes["token-reference"] = {
-            "key": [("token_reference", 1)],
-            "partialFilterExpression": {"token_reference": {"$type": "string"}},
-        }
-        indexes["continue-access-token"] = {
-            "key": [("continue_access_token", 1)],
-            "partialFilterExpression": {"continue_access_token": {"$type": "string"}},
-        }
-        await db.setup_indexes(indexes=indexes)
+        # Index setup runs once per motor client (one per event loop and mongo uri) and is rechecked periodically,
+        # not per request. Without the required indexes expired or colliding transactions could be used, so their
+        # failure fails the request (fail closed).
+        await ensure_indexes(db, indexes=INDEXES, required=REQUIRED_INDEXES)
         return db
 
     async def get_document_by_transaction_id(self: Self, transaction_id: str) -> Mapping[str, Any] | None:

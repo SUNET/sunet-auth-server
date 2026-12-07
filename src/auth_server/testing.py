@@ -163,11 +163,15 @@ class MongoTemporaryInstance(TemporaryInstance):
         return ["docker", "run", "--rm", "-p", f"{self._port!s}:27017", "docker.sunet.se/eduid/mongodb:latest"]
 
     def setup_conn(self: Self) -> bool:
+        # MongoClient connects lazily, so ping to know that the server really accepts connections
+        conn: MongoClient = MongoClient("localhost", self._port, serverSelectionTimeoutMS=1000)
         try:
-            self._conn = MongoClient("localhost", self._port)
-            logger.info(f"Connected to temporary mongodb instance: {self._conn}")
+            conn.admin.command("ping")
         except ConnectionFailure:
+            conn.close()
             return False
+        self._conn = conn
+        logger.info(f"Connected to temporary mongodb instance: {self._conn}")
         return True
 
     @property
