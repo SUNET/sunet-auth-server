@@ -27,6 +27,7 @@ from auth_server.db.client import (
     get_index_state,
 )
 from auth_server.db.mongo_cache import MongoCache
+from auth_server.db.proof_nonce import INDEXES as INDEXES_PROOF_NONCE
 from auth_server.db.proof_nonce import ProofNonceDB
 from auth_server.db.transaction_state import (
     INDEXES,
@@ -38,6 +39,7 @@ from auth_server.db.transaction_state import (
 )
 from auth_server.models.gnap import AccessTokenFlags, AccessTokenRequest, Client, GrantRequest, Key, Proof, ProofMethod
 from auth_server.testing import MongoTemporaryInstance
+from auth_server.time_utils import utc_now
 
 __author__ = "lundberg"
 
@@ -760,8 +762,8 @@ class TestProofNonceDBIndexSetup(IsolatedAsyncioTestCase):
 
     async def test_failed_ttl_index_fails_closed(self: Self) -> None:
         with (
-            patch.object(BaseDB, "setup_indexes", AsyncMock(return_value={"auto-discard-60"})),
-            pytest.raises(RuntimeError, match="auto-discard-60"),
+            patch.object(BaseDB, "setup_indexes", AsyncMock(return_value={"auto-discard-expires-at"})),
+            pytest.raises(RuntimeError, match="auto-discard-expires-at"),
         ):
             await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
 
@@ -800,9 +802,9 @@ class TestProofNonceDBIndexSetup(IsolatedAsyncioTestCase):
             for _ in range(3):
                 await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
             assert mock_delete.call_count == 1
-            # a different ttl is a different set of indexes and gets its own setup
+            # the indexes do not depend on the ttl, a different ttl shares the setup
             await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=120))
-            assert mock_delete.call_count == 2
+            assert mock_delete.call_count == 1
 
     async def test_cleanup_runs_only_until_first_good_setup(self: Self) -> None:
         original = BaseDB.setup_indexes
@@ -846,11 +848,65 @@ class TestProofNonceDBIndexSetup(IsolatedAsyncioTestCase):
     async def test_required_indexes_derived_from_indexes(self: Self) -> None:
         with patch("auth_server.db.proof_nonce.ensure_indexes", AsyncMock()) as mock_ensure:
             await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
-        assert mock_ensure.call_args.kwargs["required"] == frozenset(
-            {"auto-discard-60", "unique-key-fingerprint-nonce"}
-        )
+            await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=120))
+        expected = frozenset({"auto-discard-expires-at", "unique-key-fingerprint-nonce"})
+        # neither the index names nor the required set depend on the ttl
+        for call in mock_ensure.call_args_list:
+            assert call.kwargs["required"] == expected
+            assert frozenset(call.kwargs["indexes"]) == expected
 
     async def test_index_setup_ok(self: Self) -> None:
         db = await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
         assert await db.check_and_store(key_fingerprint="fp", nonce="n") is True
         assert await db.check_and_store(key_fingerprint="fp", nonce="n") is False
+
+    async def test_nonce_expires_at(self: Self) -> None:
+        db = await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+        assert await db.check_and_store_all(key_fingerprint="fp", nonces=["a", "b"]) is True
+        docs = await db._coll.find({}).to_list(length=None)
+        assert len(docs) == 2
+        for doc in docs:
+            assert doc["expires_at"] == doc["created_at"] + timedelta(seconds=60)
+
+    async def test_different_ttls_share_collection(self: Self) -> None:
+        # two instances with different ttls, each with its own client and so its own index setup state
+        other_client = AsyncIOMotorClient(self.mongo_db.uri, tz_aware=True)
+        try:
+            now = time.monotonic()
+            with _frozen_time(now):
+                db_a = await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+                db_b = await ProofNonceDB.init(db_client=other_client, ttl=timedelta(seconds=120))
+            # rechecks of both after the other's setup do not fail a required index
+            with _frozen_time(now + INDEX_RECHECK_INTERVAL + 1):
+                db_a = await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+                db_b = await ProofNonceDB.init(db_client=other_client, ttl=timedelta(seconds=120))
+            state_a = get_index_state(db_a, INDEXES_PROOF_NONCE)
+            state_b = get_index_state(db_b, INDEXES_PROOF_NONCE)
+            assert state_a is not state_b
+            assert state_a.indexed and state_a.last_good
+            assert state_b.indexed and state_b.last_good
+            indexes = await db_a._coll.index_information()
+            assert set(indexes) == {"_id_", "auto-discard-expires-at", "unique-key-fingerprint-nonce"}
+            assert await db_a.check_and_store(key_fingerprint="fp", nonce="a") is True
+            assert await db_b.check_and_store(key_fingerprint="fp", nonce="b") is True
+            docs = {doc["nonce"]: doc async for doc in db_a._coll.find({})}
+            assert docs["a"]["expires_at"] == docs["a"]["created_at"] + timedelta(seconds=60)
+            assert docs["b"]["expires_at"] == docs["b"]["created_at"] + timedelta(seconds=120)
+        finally:
+            other_client.close()
+
+    async def test_migrates_legacy_nonces_and_ttl_index(self: Self) -> None:
+        coll = self.db_client["auth_server"]["proof_nonces"]
+        created_at = utc_now().replace(microsecond=0)
+        await coll.insert_one({"key_fingerprint": "fp", "nonce": "legacy", "created_at": created_at})
+        await coll.create_index([("created_at", 1)], expireAfterSeconds=300, name="auto-discard-300")
+        db = await ProofNonceDB.init(db_client=self.db_client, ttl=timedelta(seconds=60))
+        doc = await coll.find_one({"nonce": "legacy"})
+        assert doc is not None
+        assert doc["expires_at"] == created_at + timedelta(seconds=60)
+        indexes = await coll.index_information()
+        assert set(indexes) == {"_id_", "auto-discard-expires-at", "unique-key-fingerprint-nonce"}
+        assert indexes["auto-discard-expires-at"]["expireAfterSeconds"] == 0
+        assert indexes["auto-discard-expires-at"]["key"] == [("expires_at", 1)]
+        # the legacy nonce still blocks a replay
+        assert await db.check_and_store(key_fingerprint="fp", nonce="legacy") is False

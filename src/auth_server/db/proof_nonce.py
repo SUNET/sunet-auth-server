@@ -22,6 +22,24 @@ logger = logging.getLogger(__name__)
 
 DUPLICATE_KEY_ERROR_CODE = 11000
 
+# Replay protection depends on the unique index, and the nonces must expire, so a failure of either fails the request
+# instead of handing out a store without replay protection. A failed drop of a stale index does not.
+# Every nonce carries its own expiry time, so the indexes do not depend on the configured ttl and instances with
+# different ttls can share the collection. The previous auto-discard-<ttl> indexes on created_at are dropped as
+# unknown indexes by the first setup.
+INDEXES: dict[str, dict[str, Any]] = {
+    "auto-discard-expires-at": {
+        "key": [("expires_at", 1)],
+        "expireAfterSeconds": 0,
+        "required": True,
+    },
+    "unique-key-fingerprint-nonce": {
+        "key": [("key_fingerprint", 1), ("nonce", 1)],
+        "unique": True,
+        "required": True,
+    },
+}
+
 
 class ProofNonceDB(BaseDB):
     """Remembers signature nonces for as long as a signature carrying them could still be accepted."""
@@ -33,33 +51,23 @@ class ProofNonceDB(BaseDB):
     @classmethod
     async def init(cls: type["ProofNonceDB"], db_client: AsyncIOMotorClient, ttl: timedelta) -> "ProofNonceDB":
         db = cls(db_client=db_client, ttl=ttl)
-        ttl_seconds = int(ttl.total_seconds())
-        # Replay protection depends on the unique index, and the nonces must expire, so a failure of either fails the
-        # request instead of handing out a store without replay protection. A failed drop of a stale index does not.
-        indexes: dict[str, dict[str, Any]] = {
-            # the ttl is part of the name so that a changed config replaces the index
-            f"auto-discard-{ttl_seconds}": {
-                "key": [("created_at", 1)],
-                "expireAfterSeconds": ttl_seconds,
-                "required": True,
-            },
-            "unique-key-fingerprint-nonce": {
-                "key": [("key_fingerprint", 1), ("nonce", 1)],
-                "unique": True,
-                "required": True,
-            },
-        }
+        ttl_ms = int(ttl.total_seconds() * 1000)
 
-        async def remove_unscoped_nonces() -> None:
+        async def migrate_nonces() -> None:
             # runs until the first successful setup, see ensure_indexes
             # leftovers from before nonces were scoped by key fingerprint would all collide in the unique index
             await db._coll.delete_many({"key_fingerprint": {"$exists": False}})
+            # nonces stored before expires_at was added would never be removed by the TTL index
+            await db._coll.update_many(
+                {"expires_at": {"$exists": False}},
+                [{"$set": {"expires_at": {"$add": ["$created_at", ttl_ms]}}}],
+            )
 
         await ensure_indexes(
             db,
-            indexes=indexes,
-            required=required_index_names(indexes),
-            before_setup=remove_unscoped_nonces,
+            indexes=INDEXES,
+            required=required_index_names(INDEXES),
+            before_setup=migrate_nonces,
         )
         return db
 
@@ -77,8 +85,9 @@ class ProofNonceDB(BaseDB):
         inserted and kept: the caller rejects the request, and a retry of the same request must stay rejected.
         """
         now = utc_now()
+        expires_at = now + self.ttl
         documents = [
-            {"key_fingerprint": key_fingerprint, "nonce": nonce, "created_at": now}
+            {"key_fingerprint": key_fingerprint, "nonce": nonce, "created_at": now, "expires_at": expires_at}
             for nonce in dict.fromkeys(nonces)  # the same nonce twice in one request is one nonce
         ]
         if not documents:
@@ -135,7 +144,7 @@ async def get_proof_nonce_store(ttl: timedelta) -> ProofNonceDB | InMemoryProofN
     global _in_memory_store  # noqa: PLW0603
     mongo_client = await get_motor_client()
     if mongo_client is not None:
-        # index setup runs once per client and ttl, see ensure_indexes
+        # index setup runs once per client, see ensure_indexes
         return await ProofNonceDB.init(db_client=mongo_client, ttl=ttl)
     if _in_memory_store is None or _in_memory_store.ttl != ttl:
         logger.warning("no database configured, httpsig nonces are only remembered in this process")

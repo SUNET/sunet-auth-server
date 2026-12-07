@@ -423,8 +423,8 @@ async def ensure_indexes(
         try:
             if before_setup is not None and not state.ever_good:
                 await before_setup()
-            # Rechecks must not drop indexes: during a rolling deploy of an index rename, or with instances using
-            # different proof nonce TTLs, they would otherwise drop each other's indexes every recheck interval.
+            # Rechecks must not drop indexes: during a rolling deploy of an index rename the old and new instances
+            # would otherwise drop each other's indexes every recheck interval.
             failed = await db.setup_indexes(indexes=indexes, drop_unknown=not state.ever_good)
         except Exception as e:
             state.next_setup_at = time.monotonic() + INDEX_ERROR_RETRY_INTERVAL
