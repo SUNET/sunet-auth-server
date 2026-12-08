@@ -8,6 +8,7 @@ import tempfile
 import time
 import warnings
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from os import environ
 from pathlib import Path
@@ -27,7 +28,7 @@ from starlette.testclient import TestClient
 
 from auth_server.api import init_auth_server_api
 from auth_server.config import ConfigurationError, load_config
-from auth_server.db.transaction_state import TransactionState
+from auth_server.db.transaction_state import FlowState, TransactionState
 from auth_server.models.gnap import AccessTokenRequest, Client, GrantRequest
 from auth_server.routers.saml2_sp import build_discovery_service_url, saml2_router
 from auth_server.saml2 import (
@@ -97,6 +98,11 @@ class TestSAMLSP(TestCase):
         self.test_transaction_state = TransactionState(
             flow_name="test",
             grant_request=GrantRequest(client=Client(key="test"), access_token=AccessTokenRequest(access=["test"])),
+            # waiting for the user to authenticate, the only state that accepts an authentication
+            flow_state=FlowState.PENDING,
+            # the interaction was started (see /interaction/redirect), the ACS only accepts an authentication then
+            interaction_session_id="test-interaction-session",
+            expires_at=utc_now() + timedelta(minutes=10),
         )
         self.transaction_states.insert_one(self.test_transaction_state.dict(exclude_none=True))
         self.test_idp = "https://idp.example.com/simplesaml/saml2/idp/metadata.php"
@@ -392,6 +398,114 @@ class TestSAMLSP(TestCase):
         assert transaction_state.saml_session_info is not None
         assert transaction_state.saml_session_info.issuer == self.test_session_info.issuer
         assert transaction_state.saml_session_info.attributes == self.test_session_info.attributes
+
+    def test_saml_acs_wrong_state(self: Self) -> None:
+        transaction_id = self.test_transaction_state.transaction_id
+        request_id = self._start_authn()
+        # the transaction was decided while the user authenticated
+        self.transaction_states.update_one(
+            {"transaction_id": transaction_id}, {"$set": {"flow_state": FlowState.APPROVED.value}}
+        )
+        response = self._post_saml_response(self._generate_auth_response(request_id, self.saml_response_tpl_success))
+        assert response.status_code == 400
+        assert response.json()["detail"] == "transaction is not waiting for authentication"
+        assert self._get_transaction_state_by_id(transaction_id).saml_session_info is None
+
+    def _stale_transaction_state(self: Self) -> AbstractContextManager[Any]:
+        """the ACS loads the transaction as it is now, as if another request changes it before the ACS writes"""
+        stale = self._get_transaction_state_by_id(self.test_transaction_state.transaction_id)
+        return mock.patch(
+            "auth_server.db.transaction_state.TransactionStateDB.get_state_by_transaction_id",
+            AsyncMock(return_value=stale),
+        )
+
+    def test_saml_acs_stale_state_does_not_undo_rotation(self: Self) -> None:
+        transaction_id = self.test_transaction_state.transaction_id
+        self.transaction_states.update_one(
+            {"transaction_id": transaction_id}, {"$set": {"continue_access_token": "token-1"}}
+        )
+        request_id = self._start_authn()
+        stale = self._stale_transaction_state()
+        # a poll rotates the continuation access token after the ACS loaded the transaction
+        self.transaction_states.update_one(
+            {"transaction_id": transaction_id}, {"$set": {"continue_access_token": "token-2"}}
+        )
+        with stale:
+            response = self._post_saml_response(
+                self._generate_auth_response(request_id, self.saml_response_tpl_success)
+            )
+        assert response.status_code == 303
+        transaction_state = self._get_transaction_state_by_id(transaction_id)
+        assert transaction_state.continue_access_token == "token-2"
+        assert transaction_state.saml_session_info is not None
+
+    def test_saml_acs_does_not_recreate_revoked_transaction(self: Self) -> None:
+        request_id = self._start_authn()
+        stale = self._stale_transaction_state()
+        # the client revokes the grant after the ACS loaded the transaction
+        self.transaction_states.delete_many({})
+        with stale:
+            response = self._post_saml_response(
+                self._generate_auth_response(request_id, self.saml_response_tpl_success)
+            )
+        assert response.status_code == 400
+        assert self.transaction_states.count_documents({}) == 0
+
+    def test_saml_acs_sets_expiry_from_now(self: Self) -> None:
+        transaction_id = self.test_transaction_state.transaction_id
+        # a stored lifetime shorter than now + transaction_state_expires_in is extended to that, not stacked on it
+        self.transaction_states.update_one(
+            {"transaction_id": transaction_id}, {"$set": {"expires_at": utc_now() + timedelta(seconds=30)}}
+        )
+        request_id = self._start_authn()
+        response = self._post_saml_response(self._generate_auth_response(request_id, self.saml_response_tpl_success))
+        assert response.status_code == 303
+        expected = utc_now() + load_config().transaction_state_expires_in
+        # the test connection is not timezone aware
+        expires_at = self._get_transaction_state_by_id(transaction_id).expires_at.replace(tzinfo=UTC)
+        assert abs(expires_at - expected) < timedelta(seconds=5)
+
+    def test_saml_acs_expired_transaction(self: Self) -> None:
+        transaction_id = self.test_transaction_state.transaction_id
+        request_id = self._start_authn()
+        # expired, but not yet removed by the TTL monitor
+        expired_at = utc_now() - timedelta(seconds=1)
+        self.transaction_states.update_one({"transaction_id": transaction_id}, {"$set": {"expires_at": expired_at}})
+        response = self._post_saml_response(self._generate_auth_response(request_id, self.saml_response_tpl_success))
+        assert response.status_code == 400
+        assert response.json()["detail"] == "transaction is not waiting for authentication"
+        transaction_state = self._get_transaction_state_by_id(transaction_id)
+        assert transaction_state.saml_session_info is None
+        # not given a new lifetime
+        assert abs(transaction_state.expires_at.replace(tzinfo=UTC) - expired_at) < timedelta(milliseconds=1)
+
+    def test_saml_acs_before_interaction_started(self: Self) -> None:
+        transaction_id = self.test_transaction_state.transaction_id
+        self.transaction_states.update_one(
+            {"transaction_id": transaction_id}, {"$unset": {"interaction_session_id": ""}}
+        )
+        request_id = self._start_authn()
+        response = self._post_saml_response(self._generate_auth_response(request_id, self.saml_response_tpl_success))
+        assert response.status_code == 400
+        assert response.json()["detail"] == "transaction is not waiting for authentication"
+        assert self._get_transaction_state_by_id(transaction_id).saml_session_info is None
+
+    def test_saml_acs_does_not_replace_the_authenticated_user(self: Self) -> None:
+        transaction_id = self.test_transaction_state.transaction_id
+        request_id = self._start_authn()
+        response = self._post_saml_response(self._generate_auth_response(request_id, self.saml_response_tpl_success))
+        assert response.status_code == 303
+        stored = self._get_transaction_state_by_id(transaction_id)
+        assert stored.saml_session_info is not None
+
+        # a second authentication for the same transaction, e.g. another user
+        request_id = self._start_authn()
+        response = self._post_saml_response(self._generate_auth_response(request_id, self.saml_response_tpl_success))
+        assert response.status_code == 400
+        assert response.json()["detail"] == "transaction is not waiting for authentication"
+        transaction_state = self._get_transaction_state_by_id(transaction_id)
+        assert transaction_state.saml_session_info == stored.saml_session_info
+        assert transaction_state.expires_at == stored.expires_at
 
     def test_saml_acs_only_targeted_id(self: Self) -> None:
         request_id = self._start_authn()

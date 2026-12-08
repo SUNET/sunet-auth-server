@@ -134,6 +134,9 @@ class BaseAuthFlow(ABC):
         self.request = request
         self.signing_key = signing_key
         self.state = self.load_state(state=state)
+        # True when self.state is a copy of a stored transaction, later writes then update the stored transaction
+        # instead of inserting a new one
+        self.state_stored = False
 
     class Meta:
         version: int = 1
@@ -193,6 +196,8 @@ class BaseAuthFlow(ABC):
             )
 
     async def continue_transaction(self: Self, continue_request: ContinueRequest | None) -> GrantResponse | None:
+        # the state was loaded from the stored transaction that is continued
+        self.state_stored = True
         await self.validate_continuation_proof(continue_request=continue_request)
 
         # run the remaining steps in the flow
@@ -424,8 +429,8 @@ class CommonFlow(BaseAuthFlow):
         self.state.flow_state = FlowState.PENDING
 
         # The user code and interaction reference are unique in the database. A collision makes the save fail with
-        # DuplicateKeyError, all references are then generated again and the save retried.
-        expires_at = self.state.expires_at
+        # DuplicateKeyError, all references are then generated again and the save retried. insert_state sets the
+        # lifetime to now + transaction_state_expires_in, the interact expires_in sent to the client.
         for attempt in range(1, INTERACTION_SAVE_ATTEMPTS + 1):
             self._set_interaction_references(
                 interaction_response=interaction_response,
@@ -434,21 +439,20 @@ class CommonFlow(BaseAuthFlow):
                 wait=wait,
             )
             try:
-                res = await transaction_state_db.save(self.state, expires_in=self.config.transaction_state_expires_in)
+                await transaction_state_db.insert_state(self.state, expires_in=self.config.transaction_state_expires_in)
             except DuplicateKeyError as e:
                 # not the error message, it holds the duplicate value, i.e. another transaction's live user code
                 key_pattern = e.details.get("keyPattern") if e.details else None
                 if not key_pattern or not any(key in key_pattern for key in INTERACTION_REFERENCE_KEYS):
                     # not a collision of the generated references, generating them again would not help
                     raise
-                # save adds expires_in to expires_at, undo that before the next attempt
-                self.state.expires_at = expires_at
                 logger.warning(
                     f"interaction reference collision for transaction {self.state.transaction_id} "
                     f"(attempt {attempt}/{INTERACTION_SAVE_ATTEMPTS}) on index key {key_pattern}"
                 )
                 continue
-            logger.debug(f"state {self.state} saved: {res}")
+            self.state_stored = True
+            logger.debug(f"state {self.state} saved")
             return self.state.grant_response
 
         logger.error(
@@ -635,6 +639,8 @@ class CommonFlow(BaseAuthFlow):
             logger.error(f"transaction flow state is {self.state.flow_state}, should be {FlowState.APPROVED}")
             raise NextFlowException(status_code=400, detail="transaction not approved, can not finalize it")
 
+        # the continuation access token of the stored transaction, finalizing it requires that it is unchanged
+        continue_access_token = self.state.continue_access_token
         self.state.flow_state = FlowState.FINALIZED
         # no interaction or continuation is allowed in finalized state
         self.state.grant_response.interact = None
@@ -644,7 +650,37 @@ class CommonFlow(BaseAuthFlow):
         if transaction_state_db is not None:
             # Save transaction state for as long as the token is valid
             # TODO: Maybe we should save data about finalized transactions in some other way
-            await transaction_state_db.save(state=self.state, expires_in=self.config.auth_token_expires_in)
+            if not self.state_stored:
+                # e.g. no interaction was needed, this is the first write of the transaction
+                await transaction_state_db.insert_state(state=self.state, expires_in=self.config.auth_token_expires_in)
+            elif continue_access_token is None:
+                # every stored transaction that can be continued has a continuation access token, the stored state
+                # is broken
+                logger.error(
+                    f"transaction {self.state.transaction_id} can not be finalized, the stored transaction has no "
+                    f"continuation access token"
+                )
+                # GNAP has no server error code, request_denied is the generic one
+                raise StopTransactionException(
+                    status_code=500,
+                    detail="stored transaction is broken, it has no continuation access token",
+                    error_code=ErrorCode.REQUEST_DENIED,
+                )
+            elif not await transaction_state_db.finalize_state(
+                state=self.state,
+                continue_access_token=continue_access_token,
+                expires_in=self.config.auth_token_expires_in,
+            ):
+                # another request finalized the transaction first, or it was revoked or has expired. The access
+                # token created for this request must not be returned.
+                logger.error(
+                    f"transaction {self.state.transaction_id} could not be finalized, it was changed or removed"
+                )
+                raise StopTransactionException(
+                    status_code=401,
+                    detail="grant is finalized or revoked and can not be continued",
+                    error_code=ErrorCode.INVALID_CONTINUATION,
+                )
 
         return self.state.grant_response
 

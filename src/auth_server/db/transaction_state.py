@@ -9,6 +9,7 @@ from typing import Any, Self, TypeVar
 
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
+from pymongo import ReturnDocument
 
 from auth_server.db.client import BaseDB, IndexSetupError, ensure_indexes, get_motor_client, required_index_names
 from auth_server.mdq import MDQData
@@ -77,6 +78,20 @@ _USER_CODE_FIELDS: dict[str, str] = {
     "grant_response.interact.user_code": "",
     "grant_response.interact.user_code_uri": "",
 }
+
+# The fields that finalizing a transaction changes (see CommonFlow.finalize_transaction and the steps before it when a
+# transaction is continued), written by finalize_state. A field that is None in the state is removed.
+_FINALIZE_FIELDS: tuple[str, ...] = (
+    "flow_state",
+    "flow_step",
+    "proof_ok",
+    "access_token_bound",
+    "token_reference",
+    "token_management_access_token",
+    "expires_at",
+)
+# no interaction or continuation is allowed in finalized state, interact and continue_ are None and so removed
+_FINALIZE_GRANT_RESPONSE_FIELDS: tuple[str, ...] = ("access_token", "subject", "interact", "continue_")
 
 
 async def get_transaction_state_db() -> TransactionStateDB | None:
@@ -314,8 +329,167 @@ class TransactionStateDB(BaseDB):
     async def remove_state(self: Self, transaction_id: str) -> None:
         await self.remove_document({"transaction_id": transaction_id})
 
-    async def save(self: Self, state: TransactionState, expires_in: timedelta) -> bool:
-        state.expires_at = state.expires_at + expires_in
-        test_doc = {"transaction_id": state.transaction_id}
-        res = await self._coll.replace_one(test_doc, state.to_dict(), upsert=True)
-        return res.acknowledged
+    # Transactions are written whole only once, by insert_state. Every later write is a conditional update of the
+    # fields it changes, with a filter on the state it expects. A request holding a stale copy of the transaction can
+    # then neither undo what another request changed in the meantime (e.g. the browser binding, the single use user
+    # code or a rotated continuation access token) nor recreate a transaction that was revoked. The TTL monitor
+    # removes expired transactions late (it runs about once a minute), so the conditional updates also only match a
+    # transaction that has not expired: an expired transaction is neither changed nor given a new lifetime.
+    # A new lifetime is always counted from now, never added to the stored expires_at, so repeated writes can not
+    # stack up lifetimes.
+
+    @staticmethod
+    def _expires_at(expires_in: timedelta) -> datetime:
+        """now + expires_in, in the millisecond precision MongoDB stores, so that the state equals what is stored"""
+        expires_at = utc_now() + expires_in
+        return expires_at.replace(microsecond=expires_at.microsecond // 1000 * 1000)
+
+    @staticmethod
+    def _not_expired(filter_: dict[str, Any]) -> dict[str, Any]:
+        return {**filter_, "expires_at": {"$gt": utc_now()}}
+
+    async def insert_state(self: Self, state: TransactionState, expires_in: timedelta) -> None:
+        """
+        Store a new transaction.
+
+        Raises DuplicateKeyError if a unique field (transaction id, user code or interaction reference) is already in
+        use. The expires_at of the state is set to now + expires_in.
+        """
+        state.expires_at = self._expires_at(expires_in)
+        await self._coll.insert_one(state.to_dict())
+
+    async def _update(
+        self: Self,
+        filter_: dict[str, Any],
+        set_: dict[str, Any],
+        unset: dict[str, Any] | None = None,
+        max_: dict[str, Any] | None = None,
+    ) -> bool:
+        """
+        Update a stored transaction that has not expired, never insert one. Returns True if a transaction matched the
+        filter.
+        """
+        update: dict[str, Any] = {"$set": set_}
+        if unset:
+            update["$unset"] = unset
+        if max_:
+            update["$max"] = max_
+        res = await self._coll.update_one(self._not_expired(filter_), update, upsert=False)
+        return res.matched_count == 1
+
+    async def rotate_continue_access_token(
+        self: Self, transaction_id: str, current: str, new: str
+    ) -> Mapping[str, Any] | None:
+        """
+        Replace the continuation access token (RFC 9635 5.).
+
+        Only the token that is currently stored can be rotated, so that a token is single use also with concurrent
+        continuation requests. The lifetime of the transaction is not changed. Returns the stored transaction after the
+        rotation, or None if the transaction is gone, expired, finalized or the token was already rotated.
+        """
+        return await self._coll.find_one_and_update(
+            self._not_expired(
+                {
+                    "transaction_id": transaction_id,
+                    "continue_access_token": current,
+                    "flow_state": {"$ne": FlowState.FINALIZED.value},
+                }
+            ),
+            {
+                "$set": {
+                    "continue_access_token": new,
+                    # the copy in the stored grant response, the state is stored without aliases
+                    "grant_response.continue_.access_token.value": new,
+                }
+            },
+            projection={"_id": False},
+            return_document=ReturnDocument.AFTER,
+            upsert=False,
+        )
+
+    async def set_saml_session_info(
+        self: Self, transaction_id: str, session_info: SessionInfo, expires_in: timedelta
+    ) -> bool:
+        """
+        Store the authenticated user of a pending transaction whose interaction has been started.
+
+        The authenticated user is stored only once, it is never replaced. The lifetime is set to now + expires_in, but
+        never shortened. Returns False if the transaction is gone, expired, no longer pending, its interaction was not
+        started or it already has an authenticated user.
+        """
+        return await self._update(
+            {
+                "transaction_id": transaction_id,
+                "flow_state": FlowState.PENDING.value,
+                "interaction_session_id": {"$exists": True},
+                "saml_session_info": {"$exists": False},
+            },
+            # serialized as the whole state is, see TransactionState.to_dict
+            {"saml_session_info": session_info.model_dump(exclude_none=True)},
+            max_={"expires_at": self._expires_at(expires_in)},
+        )
+
+    async def set_interaction_result(
+        self: Self, transaction_id: str, interaction_session_id: str, flow_state: FlowState, expires_in: timedelta
+    ) -> FlowState | None:
+        """
+        Store the user's decision for a pending transaction.
+
+        Only the browser bound to the transaction can decide. Storing the same decision again succeeds (e.g. a
+        double submitted consent form), a different decision does not. The lifetime is set to now + expires_in, but
+        never shortened. Returns the flow state before the update, that is PENDING or flow_state if the decision was
+        already stored, or None if the transaction is gone, expired, already decided otherwise or bound to another
+        browser.
+        """
+        before = await self._coll.find_one_and_update(
+            self._not_expired(
+                {
+                    "transaction_id": transaction_id,
+                    "flow_state": {"$in": [FlowState.PENDING.value, flow_state.value]},
+                    "interaction_session_id": interaction_session_id,
+                }
+            ),
+            {"$set": {"flow_state": flow_state.value}, "$max": {"expires_at": self._expires_at(expires_in)}},
+            projection={"flow_state": True},
+            return_document=ReturnDocument.BEFORE,
+            upsert=False,
+        )
+        if before is None:
+            return None
+        return FlowState(before["flow_state"])
+
+    async def finalize_state(
+        self: Self, state: TransactionState, continue_access_token: str, expires_in: timedelta
+    ) -> bool:
+        """
+        Store the result of finalizing an approved transaction that is already stored.
+
+        Only the fields that finalizing changes are written, with the values of state. The transaction must still be
+        approved, not expired and hold continue_access_token, so that it is finalized only once and a revoked or
+        expired transaction is not recreated. The expires_at of the state is set to now + expires_in. Returns False if
+        the precondition failed.
+        """
+        state.expires_at = self._expires_at(expires_in)
+        doc = state.to_dict()
+        grant_response = doc.get("grant_response", {})
+        set_: dict[str, Any] = {}
+        unset: dict[str, Any] = {}
+        for field in _FINALIZE_FIELDS:
+            if field in doc:
+                set_[field] = doc[field]
+            else:
+                unset[field] = ""
+        for field in _FINALIZE_GRANT_RESPONSE_FIELDS:
+            if field in grant_response:
+                set_[f"grant_response.{field}"] = grant_response[field]
+            else:
+                unset[f"grant_response.{field}"] = ""
+        return await self._update(
+            {
+                "transaction_id": state.transaction_id,
+                "flow_state": FlowState.APPROVED.value,
+                "continue_access_token": continue_access_token,
+            },
+            set_,
+            unset=unset,
+        )

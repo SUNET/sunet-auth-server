@@ -153,7 +153,15 @@ async def consent(
 
     assert isinstance(transaction_state, TransactionState)  # please mypy
 
-    if transaction_state.flow_state is not FlowState.PENDING:
+    if decision != "approve":
+        decided_flow_state = FlowState.DENIED
+        finished_template = "interaction_denied.jinja2"
+    else:
+        decided_flow_state = FlowState.APPROVED
+        finished_template = "interaction_finished.jinja2"
+
+    # the same decision again, e.g. a double submitted consent form, is answered as the first one was
+    if transaction_state.flow_state not in (FlowState.PENDING, decided_flow_state):
         logger.error(f"transaction flow state is {transaction_state.flow_state}, should be {FlowState.PENDING}")
         raise HTTPException(status_code=400, detail="transaction is in the wrong state")
 
@@ -171,14 +179,8 @@ async def consent(
         logger.error("csrf token mismatch in consent request")
         raise HTTPException(status_code=403, detail="consent could not be verified")
 
-    if decision != "approve":
-        logger.info(f"user denied transaction {transaction_state.transaction_id}")
-        transaction_state.flow_state = FlowState.DENIED
-        finished_template = "interaction_denied.jinja2"
-    else:
-        logger.info(f"user approved transaction {transaction_state.transaction_id}")
-        transaction_state.flow_state = FlowState.APPROVED
-        finished_template = "interaction_finished.jinja2"
+    logger.info(f"user decision for transaction {transaction_state.transaction_id}: {decided_flow_state}")
+    transaction_state.flow_state = decided_flow_state
 
     return await finish_interaction(
         request=request,
@@ -262,8 +264,24 @@ async def finish_interaction(
         logger.error(f"transaction {transaction_state.transaction_id} has no interaction reference, can not finish")
         raise HTTPException(status_code=400, detail="interaction can not be finished")
 
-    # the caller has set the flow state to the user's decision, persist it before notifying the client
-    await transaction_db.save(state=transaction_state, expires_in=config.transaction_state_expires_in)
+    # the caller has set the flow state to the user's decision, persist it before notifying the client. Only the
+    # decision is written, and only while the transaction is pending (or already has this decision), bound to this
+    # browser and not expired, so that a stale copy can not undo concurrent changes or recreate a revoked transaction.
+    assert transaction_state.interaction_session_id is not None  # please mypy, checked by the caller
+    previous_flow_state = await transaction_db.set_interaction_result(
+        transaction_id=transaction_state.transaction_id,
+        interaction_session_id=transaction_state.interaction_session_id,
+        flow_state=transaction_state.flow_state,
+        expires_in=config.transaction_state_expires_in,
+    )
+    if previous_flow_state is None:
+        logger.error(
+            f"transaction {transaction_state.transaction_id} is no longer pending, was decided otherwise, has expired "
+            f"or was removed"
+        )
+        raise HTTPException(status_code=400, detail="transaction is in the wrong state")
+    # the client was already notified of this decision, e.g. the consent form was submitted twice
+    repeated_decision = previous_flow_state is not FlowState.PENDING
 
     # notify the client if any finish method was agreed upon
     if transaction_state.grant_request.interact and transaction_state.grant_request.interact.finish:
@@ -294,12 +312,15 @@ async def finish_interaction(
                 params={"hash": interaction_hash, "interact_ref": interact_ref},
             )
             return RedirectResponse(redirect_url, status_code=303)
-        # push method
+        # push method, the client is only notified of a decision once
         elif transaction_state.grant_request.interact.finish.method is FinishInteractionMethod.PUSH:
-            background_tasks.add_task(
-                push_interaction_finish,
-                url=transaction_state.grant_request.interact.finish.uri,
-                interaction_hash=interaction_hash,
-                interaction_reference=interact_ref,
-            )
+            if repeated_decision:
+                logger.info(f"transaction {transaction_state.transaction_id} decision repeated, client already pushed")
+            else:
+                background_tasks.add_task(
+                    push_interaction_finish,
+                    url=transaction_state.grant_request.interact.finish.uri,
+                    interaction_hash=interaction_hash,
+                    interaction_reference=interact_ref,
+                )
     return templates.TemplateResponse(request=request, name=finished_template, context={"request": request})

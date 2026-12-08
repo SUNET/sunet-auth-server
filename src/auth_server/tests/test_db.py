@@ -3,7 +3,7 @@ import gc
 import time
 from collections.abc import Collection, Mapping
 from contextlib import AbstractContextManager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Self
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
@@ -42,7 +42,10 @@ from auth_server.db.transaction_state import (
 from auth_server.models.gnap import (
     AccessTokenFlags,
     AccessTokenRequest,
+    AccessTokenResponse,
     Client,
+    Continue,
+    ContinueAccessToken,
     GrantRequest,
     InteractionResponse,
     Key,
@@ -50,6 +53,7 @@ from auth_server.models.gnap import (
     ProofMethod,
     UserCodeURI,
 )
+from auth_server.saml2 import AuthnInfo, NameID, SAMLAttributes, SessionInfo
 from auth_server.testing import MongoTemporaryInstance
 from auth_server.time_utils import utc_now
 
@@ -61,13 +65,21 @@ def _frozen_time(now: float) -> AbstractContextManager[Any]:
     return patch("auth_server.db.client.time", Mock(monotonic=Mock(return_value=now)))
 
 
+def _ms(dt: datetime) -> datetime:
+    """MongoDB stores datetimes with millisecond precision"""
+    return dt.replace(microsecond=dt.microsecond // 1000 * 1000)
+
+
 def _test_state() -> TestState:
+    now = _ms(utc_now())
     return TestState(
         flow_name="TestFlow",
         grant_request=GrantRequest(
             client=Client(key=Key(proof=Proof(method=ProofMethod.TEST))),
             access_token=AccessTokenRequest(flags=[AccessTokenFlags.BEARER]),
         ),
+        created_at=now,
+        expires_at=now,
     )
 
 
@@ -363,7 +375,7 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
             ),
             flow_state=FlowState.PENDING,
         )
-        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
         return state
 
     async def test_start_interaction_only_binds_one_browser(self: Self) -> None:
@@ -411,7 +423,7 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
         state = _test_state()
         state.flow_state = FlowState.PENDING
         state.user_code = "abcd1234"
-        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
         assert await self.transaction_state_db.get_state_by_user_code("abcd1234") is not None
 
         assert await self.transaction_state_db.start_interaction(
@@ -433,7 +445,7 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
             user_code="abcd1234",
             user_code_uri=UserCodeURI(code="abcd1234", uri="https://example.com/code"),
         )
-        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
         doc = await self.transaction_state_db.get_document_by_transaction_id(state.transaction_id)
         assert doc is not None
         assert doc["grant_response"]["interact"]["user_code"] == "abcd1234"
@@ -450,6 +462,334 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
         assert "user_code_uri" not in doc["grant_response"]["interact"]
         # the rest of the interaction response is kept
         assert doc["grant_response"]["interact"]["redirect"] == "https://example.com/redirect"
+
+    async def _insert_continuable_state(self: Self, flow_state: FlowState = FlowState.PENDING) -> TestState:
+        state = _test_state()
+        state.flow_state = flow_state
+        state.continue_access_token = "token-1"
+        state.interaction_session_id = "session"
+        state.grant_response.continue_ = Continue(
+            uri="https://example.com/continue", access_token=ContinueAccessToken(value="token-1")
+        )
+        state.grant_response.interact = InteractionResponse(redirect="https://example.com/redirect")
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
+        return state
+
+    async def _get_doc(self: Self, transaction_id: str) -> Mapping[str, Any]:
+        doc = await self.transaction_state_db.get_document_by_transaction_id(transaction_id)
+        assert doc is not None
+        return doc
+
+    def _assert_about(self: Self, value: datetime, expected: datetime) -> None:
+        assert abs(value - expected) < timedelta(seconds=5)
+
+    async def _expire(self: Self, transaction_id: str) -> datetime:
+        """expire the transaction, as if the TTL monitor has not removed it yet"""
+        expired_at = _ms(utc_now() - timedelta(seconds=1))
+        await self.transaction_state_db._coll.update_one(
+            {"transaction_id": transaction_id}, {"$set": {"expires_at": expired_at}}
+        )
+        return expired_at
+
+    async def test_insert_state(self: Self) -> None:
+        state = _test_state()
+        # an old expires_at is not added to, the lifetime is counted from now
+        state.expires_at = state.expires_at - timedelta(hours=1)
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
+        self._assert_about(state.expires_at, utc_now() + timedelta(minutes=10))
+        doc = await self._get_doc(state.transaction_id)
+        assert TestState.from_dict(doc) == state
+
+    async def test_rotate_continue_access_token(self: Self) -> None:
+        state = await self._insert_continuable_state()
+        before = await self._get_doc(state.transaction_id)
+        rotated = await self.transaction_state_db.rotate_continue_access_token(
+            transaction_id=state.transaction_id, current="token-1", new="token-2"
+        )
+        doc = await self._get_doc(state.transaction_id)
+        # the stored transaction after the rotation is returned
+        assert rotated == {k: v for k, v in doc.items() if k != "_id"}
+        assert doc["continue_access_token"] == "token-2"
+        assert doc["grant_response"]["continue_"]["access_token"]["value"] == "token-2"
+        # nothing else is changed, not the lifetime either
+        assert {k: v for k, v in doc.items() if k not in ("continue_access_token", "grant_response")} == {
+            k: v for k, v in before.items() if k not in ("continue_access_token", "grant_response")
+        }
+        # the old token can not be rotated again
+        assert (
+            await self.transaction_state_db.rotate_continue_access_token(
+                transaction_id=state.transaction_id, current="token-1", new="token-3"
+            )
+            is None
+        )
+        assert (await self._get_doc(state.transaction_id))["continue_access_token"] == "token-2"
+
+    async def test_rotate_continue_access_token_returns_concurrent_changes(self: Self) -> None:
+        state = _test_state()
+        state.flow_state = FlowState.PENDING
+        state.continue_access_token = "token-1"
+        state.user_code = "abcd1234"
+        state.grant_response.continue_ = Continue(
+            uri="https://example.com/continue", access_token=ContinueAccessToken(value="token-1")
+        )
+        state.grant_response.interact = InteractionResponse(
+            redirect="https://example.com/redirect", user_code="abcd1234"
+        )
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
+        # a browser starts the interaction after the poll loaded the transaction, the user code is removed
+        assert await self.transaction_state_db.start_interaction(
+            transaction_id=state.transaction_id, interaction_session_id="session", interaction_csrf_token="csrf"
+        )
+        rotated = await self.transaction_state_db.rotate_continue_access_token(
+            transaction_id=state.transaction_id, current="token-1", new="token-2"
+        )
+        assert rotated is not None
+        assert "user_code" not in rotated
+        assert "user_code" not in rotated["grant_response"]["interact"]
+        assert rotated["grant_response"]["continue_"]["access_token"]["value"] == "token-2"
+
+    async def test_rotate_continue_access_token_of_finalized_transaction(self: Self) -> None:
+        state = await self._insert_continuable_state(flow_state=FlowState.FINALIZED)
+        assert (
+            await self.transaction_state_db.rotate_continue_access_token(
+                transaction_id=state.transaction_id, current="token-1", new="token-2"
+            )
+            is None
+        )
+        assert (await self._get_doc(state.transaction_id))["continue_access_token"] == "token-1"
+
+    async def test_rotate_continue_access_token_of_missing_transaction(self: Self) -> None:
+        assert (
+            await self.transaction_state_db.rotate_continue_access_token(
+                transaction_id="missing", current="token-1", new="token-2"
+            )
+            is None
+        )
+        assert await self.transaction_state_db.db_count() == 0
+
+    @staticmethod
+    def _session_info(user_id: str = "user-id") -> SessionInfo:
+        return SessionInfo(
+            issuer="https://idp.example.com",
+            authn_info=[AuthnInfo(authn_class="https://refeds.org/profile/mfa", authn_instant=_ms(utc_now()))],
+            name_id=NameID(format="urn:oasis:names:tc:SAML:2.0:nameid-format:persistent", id=user_id),
+            attributes=SAMLAttributes(eppn=f"{user_id}@example.com"),
+        )
+
+    async def test_set_saml_session_info(self: Self) -> None:
+        state = await self._insert_continuable_state()
+        session_info = self._session_info()
+        assert await self.transaction_state_db.set_saml_session_info(
+            transaction_id=state.transaction_id, session_info=session_info, expires_in=timedelta(minutes=30)
+        )
+        doc = await self._get_doc(state.transaction_id)
+        # the lifetime is counted from now, not added to the stored one
+        self._assert_about(doc["expires_at"], utc_now() + timedelta(minutes=30))
+        # stored as the whole state would have stored it
+        state.saml_session_info = session_info
+        state.expires_at = doc["expires_at"]
+        assert TestState.from_dict(doc) == state
+
+    async def test_set_saml_session_info_does_not_shorten_the_lifetime(self: Self) -> None:
+        state = await self._insert_continuable_state()
+        expires_at = (await self._get_doc(state.transaction_id))["expires_at"]
+        assert await self.transaction_state_db.set_saml_session_info(
+            transaction_id=state.transaction_id, session_info=self._session_info(), expires_in=timedelta(minutes=1)
+        )
+        assert (await self._get_doc(state.transaction_id))["expires_at"] == expires_at
+
+    async def test_set_saml_session_info_only_once(self: Self) -> None:
+        state = await self._insert_continuable_state()
+        assert await self.transaction_state_db.set_saml_session_info(
+            transaction_id=state.transaction_id, session_info=self._session_info(), expires_in=timedelta(minutes=10)
+        )
+        before = await self._get_doc(state.transaction_id)
+        assert not await self.transaction_state_db.set_saml_session_info(
+            transaction_id=state.transaction_id,
+            session_info=self._session_info(user_id="other-user"),
+            expires_in=timedelta(minutes=30),
+        )
+        assert await self._get_doc(state.transaction_id) == before
+
+    async def test_set_saml_session_info_interaction_not_started(self: Self) -> None:
+        state = _test_state()
+        state.flow_state = FlowState.PENDING
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
+        assert not await self.transaction_state_db.set_saml_session_info(
+            transaction_id=state.transaction_id, session_info=self._session_info(), expires_in=timedelta(minutes=10)
+        )
+        assert "saml_session_info" not in await self._get_doc(state.transaction_id)
+
+    async def test_set_saml_session_info_wrong_state(self: Self) -> None:
+        state = await self._insert_continuable_state(flow_state=FlowState.APPROVED)
+        assert not await self.transaction_state_db.set_saml_session_info(
+            transaction_id=state.transaction_id, session_info=self._session_info(), expires_in=timedelta(minutes=10)
+        )
+        assert "saml_session_info" not in await self._get_doc(state.transaction_id)
+
+    async def test_set_saml_session_info_missing_transaction(self: Self) -> None:
+        assert not await self.transaction_state_db.set_saml_session_info(
+            transaction_id="missing", session_info=self._session_info(), expires_in=timedelta(minutes=10)
+        )
+        assert await self.transaction_state_db.db_count() == 0
+
+    async def test_set_interaction_result(self: Self) -> None:
+        state = await self._insert_continuable_state()
+        previous = await self.transaction_state_db.set_interaction_result(
+            transaction_id=state.transaction_id,
+            interaction_session_id="session",
+            flow_state=FlowState.APPROVED,
+            expires_in=timedelta(minutes=30),
+        )
+        assert previous is FlowState.PENDING
+        doc = await self._get_doc(state.transaction_id)
+        assert doc["flow_state"] == FlowState.APPROVED.value
+        # the lifetime is counted from now, not added to the stored one
+        self._assert_about(doc["expires_at"], utc_now() + timedelta(minutes=30))
+        # the same decision again is accepted, e.g. a double submitted consent form
+        assert (
+            await self.transaction_state_db.set_interaction_result(
+                transaction_id=state.transaction_id,
+                interaction_session_id="session",
+                flow_state=FlowState.APPROVED,
+                expires_in=timedelta(minutes=30),
+            )
+            is FlowState.APPROVED
+        )
+        # another decision is not
+        assert (
+            await self.transaction_state_db.set_interaction_result(
+                transaction_id=state.transaction_id,
+                interaction_session_id="session",
+                flow_state=FlowState.DENIED,
+                expires_in=timedelta(minutes=30),
+            )
+            is None
+        )
+        assert (await self._get_doc(state.transaction_id))["flow_state"] == FlowState.APPROVED.value
+
+    async def test_set_interaction_result_does_not_shorten_the_lifetime(self: Self) -> None:
+        state = await self._insert_continuable_state()
+        expires_at = (await self._get_doc(state.transaction_id))["expires_at"]
+        assert await self.transaction_state_db.set_interaction_result(
+            transaction_id=state.transaction_id,
+            interaction_session_id="session",
+            flow_state=FlowState.DENIED,
+            expires_in=timedelta(minutes=1),
+        )
+        assert (await self._get_doc(state.transaction_id))["expires_at"] == expires_at
+
+    async def test_set_interaction_result_other_browser(self: Self) -> None:
+        state = await self._insert_continuable_state()
+        assert (
+            await self.transaction_state_db.set_interaction_result(
+                transaction_id=state.transaction_id,
+                interaction_session_id="other-session",
+                flow_state=FlowState.APPROVED,
+                expires_in=timedelta(minutes=10),
+            )
+            is None
+        )
+        assert (await self._get_doc(state.transaction_id))["flow_state"] == FlowState.PENDING.value
+
+    async def test_set_interaction_result_missing_transaction(self: Self) -> None:
+        assert (
+            await self.transaction_state_db.set_interaction_result(
+                transaction_id="missing",
+                interaction_session_id="session",
+                flow_state=FlowState.APPROVED,
+                expires_in=timedelta(minutes=10),
+            )
+            is None
+        )
+        assert await self.transaction_state_db.db_count() == 0
+
+    def _finalized(self: Self, state: TestState) -> TestState:
+        """what finalizing does to the state, see CommonFlow.create_auth_token and finalize_transaction"""
+        finalized = state.model_copy(deep=True)
+        finalized.flow_state = FlowState.FINALIZED
+        finalized.flow_step = "finalize_transaction"
+        finalized.proof_ok = True
+        finalized.token_reference = "token-reference"
+        finalized.token_management_access_token = "management-token"
+        finalized.grant_response.access_token = AccessTokenResponse(value="access-token", expires_in=3600)
+        finalized.grant_response.interact = None
+        finalized.grant_response.continue_ = None
+        return finalized
+
+    async def test_finalize_state(self: Self) -> None:
+        state = await self._insert_continuable_state(flow_state=FlowState.APPROVED)
+        stored = TestState.from_dict(await self._get_doc(state.transaction_id))
+        finalized = self._finalized(stored)
+        assert await self.transaction_state_db.finalize_state(
+            state=finalized, continue_access_token="token-1", expires_in=timedelta(hours=1)
+        )
+        # the lifetime is counted from now, not added to the stored one
+        self._assert_about(finalized.expires_at, utc_now() + timedelta(hours=1))
+        doc = await self._get_doc(state.transaction_id)
+        # the same document as writing the whole state would have stored
+        assert {k: v for k, v in doc.items() if k != "_id"} == finalized.to_dict()
+        assert "interact" not in doc["grant_response"]
+        assert "continue_" not in doc["grant_response"]
+        # a transaction is only finalized once
+        again = self._finalized(stored)
+        again.token_reference = "other-token-reference"
+        assert not await self.transaction_state_db.finalize_state(
+            state=again, continue_access_token="token-1", expires_in=timedelta(hours=1)
+        )
+        assert (await self._get_doc(state.transaction_id))["token_reference"] == "token-reference"
+
+    async def test_finalize_state_wrong_precondition(self: Self) -> None:
+        for flow_state, continue_access_token in ((FlowState.PENDING, "token-1"), (FlowState.APPROVED, "token-0")):
+            state = await self._insert_continuable_state(flow_state=flow_state)
+            assert not await self.transaction_state_db.finalize_state(
+                state=self._finalized(state), continue_access_token=continue_access_token, expires_in=timedelta(0)
+            )
+            doc = await self._get_doc(state.transaction_id)
+            assert doc["flow_state"] == flow_state.value
+            assert "token_reference" not in doc
+
+    async def test_finalize_state_missing_transaction(self: Self) -> None:
+        assert not await self.transaction_state_db.finalize_state(
+            state=self._finalized(_test_state()), continue_access_token="token-1", expires_in=timedelta(0)
+        )
+        assert await self.transaction_state_db.db_count() == 0
+
+    async def test_expired_transaction_is_not_updated(self: Self) -> None:
+        """Expired transactions that the TTL monitor has not removed yet are neither changed nor extended"""
+        for flow_state in (FlowState.PENDING, FlowState.APPROVED):
+            state = await self._insert_continuable_state(flow_state=flow_state)
+            expired_at = await self._expire(state.transaction_id)
+            before = await self._get_doc(state.transaction_id)
+
+            assert (
+                await self.transaction_state_db.rotate_continue_access_token(
+                    transaction_id=state.transaction_id, current="token-1", new="token-2"
+                )
+                is None
+            )
+            assert not await self.transaction_state_db.set_saml_session_info(
+                transaction_id=state.transaction_id,
+                session_info=self._session_info(),
+                expires_in=timedelta(minutes=10),
+            )
+            assert (
+                await self.transaction_state_db.set_interaction_result(
+                    transaction_id=state.transaction_id,
+                    interaction_session_id="session",
+                    flow_state=FlowState.APPROVED,
+                    expires_in=timedelta(minutes=10),
+                )
+                is None
+            )
+            stored = TestState.from_dict(before)
+            assert not await self.transaction_state_db.finalize_state(
+                state=self._finalized(stored), continue_access_token="token-1", expires_in=timedelta(hours=1)
+            )
+
+            doc = await self._get_doc(state.transaction_id)
+            assert doc == before
+            assert doc["expires_at"] == expired_at
 
 
 class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
@@ -468,7 +808,7 @@ class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
         state = _test_state()
         for name, value in references.items():
             setattr(state, name, value)
-        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
         return state
 
     async def test_duplicate_references_are_rejected(self: Self) -> None:
@@ -477,6 +817,15 @@ class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
             with pytest.raises(DuplicateKeyError):
                 await self._save(**{attr: f"{attr}-value"})
             assert await self.transaction_state_db.db_count(spec={attr: f"{attr}-value"}) == 1
+
+    async def test_insert_state_does_not_replace_a_stored_transaction(self: Self) -> None:
+        state = await self._save()
+        state.flow_state = FlowState.APPROVED
+        with pytest.raises(DuplicateKeyError):
+            await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(0))
+        doc = await self.transaction_state_db.get_document_by_transaction_id(state.transaction_id)
+        assert doc is not None
+        assert doc["flow_state"] == FlowState.PROCESSING.value
 
     async def test_continue_reference_index_is_not_unique(self: Self) -> None:
         # older versions stored short continue references that may collide, a unique index could not be built
@@ -536,7 +885,7 @@ class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
         state.flow_state = FlowState.PENDING
         for name, value in fields.items():
             setattr(state, name, value)
-        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
         return state
 
     async def test_duplicate_references_are_removed_before_the_required_index_is_built(self: Self) -> None:
@@ -578,7 +927,7 @@ class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
         finalized = _test_state()
         finalized.flow_state = FlowState.FINALIZED
         finalized.user_code = "code-finalized"
-        await self.transaction_state_db.save(state=finalized, expires_in=timedelta(minutes=10))
+        await self.transaction_state_db.insert_state(state=finalized, expires_in=timedelta(minutes=10))
 
         with self.assertLogs("auth_server.db.transaction_state", level="WARNING") as logs:
             await TransactionStateDB.init(db_client=self.db_client)
@@ -602,7 +951,7 @@ class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
             user_code=user_code,
             user_code_uri=UserCodeURI(code=user_code, uri="https://example.com/code"),
         )
-        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
 
     def _assert_user_code_removed(self: Self, doc: Mapping[str, Any] | None) -> None:
         assert doc is not None
@@ -829,7 +1178,7 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
                 assert mock_setup.call_count == 2
         # requests work again
         test_state = _test_state()
-        await db.save(state=test_state, expires_in=timedelta(minutes=10))
+        await db.insert_state(state=test_state, expires_in=timedelta(minutes=10))
         assert await db.get_state_by_transaction_id(transaction_id=test_state.transaction_id) is not None
 
     async def test_optional_index_failure_does_not_break_init(self: Self) -> None:
@@ -863,7 +1212,7 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
                 assert await TransactionStateDB.init(db_client=self.db_client) is not None
             assert mock_setup.call_count == 2
         test_state = _test_state()
-        await db.save(state=test_state, expires_in=timedelta(minutes=10))
+        await db.insert_state(state=test_state, expires_in=timedelta(minutes=10))
         assert await db.get_state_by_transaction_id(transaction_id=test_state.transaction_id) is not None
 
     async def test_setup_exception_backs_off(self: Self) -> None:
