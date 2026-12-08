@@ -210,10 +210,12 @@ class TransactionStateDB(BaseDB):
         if not missing:
             return
         try:
-            if "user_code" in missing:
-                await self._remove_used_user_codes()
+            # duplicates first: clearing used codes first would leave a pending transaction as the only holder of a
+            # code shared with a started one, and the old code would then open the pending transaction
             for field in sorted(missing):
                 await self._remove_duplicates(field)
+            if "user_code" in missing:
+                await self._remove_used_user_codes()
         except Exception as e:
             # the unique indexes are missing and will not be built without the migration: report them as failed so
             # that a store that was good before fails closed instead of being used without them

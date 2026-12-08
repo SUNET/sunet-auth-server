@@ -712,6 +712,24 @@ class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
         with _frozen_time(state.next_setup_at - 1), pytest.raises(RuntimeError):
             await TransactionStateDB.init(db_client=self.db_client)
 
+    async def test_code_shared_by_started_and_pending_transaction_is_removed_from_both(self: Self) -> None:
+        state = get_index_state(self.transaction_state_db, INDEXES)
+        await self.transaction_state_db._coll.drop_index("unique-user-code-v2")
+        await self.transaction_state_db._coll.insert_many(
+            [
+                {"transaction_id": "started", "flow_state": "finalized", "user_code": "shared"},
+                {"transaction_id": "pending", "flow_state": "pending", "user_code": "shared"},
+            ]
+        )
+        with _frozen_time(state.next_setup_at + 1):
+            await TransactionStateDB.init(db_client=self.db_client)
+        # the old code must not open the other transaction
+        assert await self.transaction_state_db.get_state_by_user_code("shared") is None
+        for transaction_id in ("started", "pending"):
+            doc = await self.transaction_state_db.get_document_by_transaction_id(transaction_id)
+            assert doc is not None
+            assert "user_code" not in doc
+
     async def test_migration_only_for_the_missing_index(self: Self) -> None:
         state = get_index_state(self.transaction_state_db, INDEXES)
         await self.transaction_state_db._coll.drop_index("unique-interaction-reference-v2")
