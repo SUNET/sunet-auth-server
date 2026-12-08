@@ -558,6 +558,17 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
         )
         assert (await self._get_doc(state.transaction_id))["continue_access_token"] == "token-1"
 
+    async def test_rotate_continue_access_token_of_denied_transaction(self: Self) -> None:
+        state = await self._insert_continuable_state(flow_state=FlowState.DENIED)
+        assert (
+            await self.transaction_state_db.rotate_continue_access_token(
+                transaction_id=state.transaction_id, current="token-1", new="token-2"
+            )
+            is None
+        )
+        # the client keeps a working token to remove the transaction
+        assert (await self._get_doc(state.transaction_id))["continue_access_token"] == "token-1"
+
     async def test_rotate_continue_access_token_of_missing_transaction(self: Self) -> None:
         assert (
             await self.transaction_state_db.rotate_continue_access_token(

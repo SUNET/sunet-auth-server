@@ -2390,6 +2390,11 @@ class TestAuthServer(TestCase):
         assert response.status_code == 403
         assert response.json()["error"]["code"] == "user_denied"
         assert "continue" not in response.json()
+        # the token was not consumed, so the client can still remove the transaction
+        assert self._get_transaction_doc(transaction_id)["continue_access_token"] == token
+        response = self.client.delete(continue_response["uri"], headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 204
+        assert self.transaction_states.count_documents({}) == 0
 
     def test_stale_poll_does_not_recreate_revoked_transaction(self: Self) -> None:
         transaction_id, grant_response = self._start_stale_write_transaction()

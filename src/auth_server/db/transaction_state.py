@@ -385,14 +385,15 @@ class TransactionStateDB(BaseDB):
 
         Only the token that is currently stored can be rotated, so that a token is single use also with concurrent
         continuation requests. The lifetime of the transaction is not changed. Returns the stored transaction after the
-        rotation, or None if the transaction is gone, expired, finalized or the token was already rotated.
+        rotation, or None if the transaction is gone, expired, denied, finalized or the token was already rotated.
         """
         return await self._coll.find_one_and_update(
             self._not_expired(
                 {
                     "transaction_id": transaction_id,
                     "continue_access_token": current,
-                    "flow_state": {"$ne": FlowState.FINALIZED.value},
+                    # a denied transaction keeps its token, so the client can still remove it with DELETE /continue
+                    "flow_state": {"$nin": [FlowState.DENIED.value, FlowState.FINALIZED.value]},
                 }
             ),
             {

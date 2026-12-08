@@ -27,6 +27,7 @@ from auth_server.models.gnap import (
     SubjectAssertionFormat,
 )
 from auth_server.models.jose import ECJWK, JWKS, OKPJWK, RSAJWK, SymmetricJWK
+from auth_server.time_utils import utc_now
 from auth_server.utils import get_hex_uuid4, get_signing_key, load_jwks
 
 __author__ = "lundberg"
@@ -248,6 +249,24 @@ async def continue_transaction(
             new=get_hex_uuid4(),
         )
         if rotated_doc is None:
+            # the user may have denied the request after this request loaded the transaction: the token is not rotated
+            # then, so the client can still remove the transaction with it
+            try:
+                current_doc = await transaction_db.get_document_by_continue_access_token(
+                    continue_access_token=current_continue_access_token
+                )
+            except MultipleDocumentsReturned:
+                current_doc = None
+            if (
+                current_doc is not None
+                and current_doc.get("flow_state") == FlowState.DENIED.value
+                and flow.load_state(state=current_doc).expires_at > utc_now()
+            ):
+                raise GNAPErrorException(
+                    status_code=403,
+                    error_code=ErrorCode.USER_DENIED,
+                    description="the user denied the request",
+                )
             # another continuation request rotated the token first, or the transaction was revoked or has expired
             logger.error(
                 f"continuation access token of transaction {transaction_state.transaction_id} already used, or the "
@@ -260,15 +279,7 @@ async def continue_transaction(
             )
         # respond with the stored transaction, not the copy loaded before the rotation: another request may have
         # changed it in the meantime, e.g. started the interaction and so removed the single use user code
-        rotated_state = flow.load_state(state=rotated_doc)
-        if rotated_state.flow_state == FlowState.DENIED:
-            # the user denied the request after this request loaded the transaction
-            raise GNAPErrorException(
-                status_code=403,
-                error_code=ErrorCode.USER_DENIED,
-                description="the user denied the request",
-            )
-        return rotated_state.grant_response
+        return flow.load_state(state=rotated_doc).grant_response
 
     logger.debug(f"transaction state: {transaction_state.flow_state}. Continuing flow")
     # continue the transaction
