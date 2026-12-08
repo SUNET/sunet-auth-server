@@ -4,6 +4,26 @@
     <h1>Approve access</h1>
     <p class="lead">An application is requesting access to your identity.</p>
 
+    {% if client_display %}
+    <section class="section client" aria-labelledby="client-heading">
+        <h2 id="client-heading">Application</h2>
+        <div class="client-identity">
+            {% if client_display.logo_uri %}
+            <img class="client-logo" src="{{ client_display.logo_uri }}" alt="" width="48" height="48"
+                 referrerpolicy="no-referrer" loading="lazy" decoding="async">
+            {% endif %}
+            <div>
+                <p class="client-name">{{ client_display.name or "Unnamed application" }}</p>
+                {% if client_display.uri %}
+                <p class="client-uri"><a href="{{ client_display.uri }}" target="_blank"
+                   rel="noopener noreferrer">{{ client_display.uri_host }}</a></p>
+                {% endif %}
+            </div>
+        </div>
+        <p class="client-note">Name, link and logo are provided by the application and have not been verified.</p>
+    </section>
+    {% endif %}
+
     <section class="section">
         <h2>Requested access</h2>
         {% if requested_access %}

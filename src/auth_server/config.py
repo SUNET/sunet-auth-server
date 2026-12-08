@@ -88,6 +88,10 @@ class AuthServerConfig(BaseSettings):
     auth_token_expires_in: timedelta = Field(default=timedelta(hours=10))
     # allow clients to request bearer access tokens, key-bound tokens are issued otherwise
     allow_bearer_tokens: bool = True
+    # domains the client provided logo on the consent screen may be loaded from, the browser fetches it from the client
+    # controlled uri. "*.example.org" matches any subdomain of example.org but not example.org itself, "example.org"
+    # only matches example.org. An empty list disables client logos.
+    client_logo_allowed_domains: list[str] = Field(default_factory=lambda: ["sunet.se", "*.sunet.se"])
     http_client_timeout: timedelta = Field(default=timedelta(seconds=10), gt=timedelta(0))
     proof_jws_max_age: timedelta = Field(default=timedelta(minutes=5))
     proof_httpsig_max_age: timedelta = Field(default=timedelta(minutes=5))
