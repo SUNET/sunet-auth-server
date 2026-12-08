@@ -193,7 +193,10 @@ async def redirect_to_idp(saml2_sp: SAML2SP, authn_id: AuthnRequestRef, idp_enti
 @saml2_router.post(
     "/sp/saml2-acs",
     responses={
-        400: {"description": "Bad SAML response or unknown authentication request"},
+        400: {
+            "description": "Bad SAML response, unknown authentication request or transaction not waiting for "
+            "authentication"
+        },
         401: {"description": "SAML status error or authentication context mismatch"},
         404: {"description": "Transaction not found"},
         500: {"description": "SAML response processing failed"},
@@ -252,8 +255,19 @@ async def assertion_consumer_service(
             logger.error(f"Asserted: {assertion_data.session_info.authn_info}")
             raise HTTPException(status_code=401, detail="authentication context mismatch")
 
-    transaction_state.saml_session_info = assertion_data.session_info
-    await transaction_db.save(transaction_state, expires_in=config.transaction_state_expires_in)
+    # only the authenticated user is written, and only once, while the transaction is pending, its interaction has
+    # been started and it has not expired. A stale copy can then not undo concurrent changes or recreate a revoked
+    # transaction, and a later SAML response can not replace the user that was authenticated first.
+    if not await transaction_db.set_saml_session_info(
+        transaction_id=transaction_state.transaction_id,
+        session_info=assertion_data.session_info,
+        expires_in=config.transaction_state_expires_in,
+    ):
+        logger.error(
+            f"transaction {transaction_state.transaction_id} is not waiting for authentication: not pending, "
+            f"interaction not started, user already authenticated, expired or removed"
+        )
+        raise HTTPException(status_code=400, detail="transaction is not waiting for authentication")
     logger.debug(f"saml_assertion added to transaction state with id: {transaction_id}")
 
     finish_interaction_url = request.url_for("redirect", transaction_id=transaction_id)

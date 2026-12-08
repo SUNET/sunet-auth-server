@@ -3,7 +3,8 @@ import base64
 import json
 import re
 from collections.abc import Mapping
-from datetime import timedelta
+from contextlib import AbstractContextManager
+from datetime import UTC, datetime, timedelta
 from os import environ
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -37,6 +38,7 @@ from auth_server.models.claims import Claims, Confirmation
 from auth_server.models.gnap import (
     AccessTokenFlags,
     AccessTokenRequest,
+    AccessTokenResponse,
     Client,
     ContinueRequest,
     FinishInteraction,
@@ -1936,12 +1938,14 @@ class TestAuthServer(TestCase):
         )
         client = TestClient(self.app, raise_server_exceptions=False)
         with (
-            patch("auth_server.db.transaction_state.TransactionStateDB.save", AsyncMock(side_effect=error)) as save,
+            patch(
+                "auth_server.db.transaction_state.TransactionStateDB.insert_state", AsyncMock(side_effect=error)
+            ) as insert_state,
             patch("auth_server.flows.logger") as flows_logger,
         ):
             response = client.post("/transaction", json=grant_request)
         assert response.status_code == 500
-        assert save.await_count == 1
+        assert insert_state.await_count == 1
         for call in flows_logger.warning.call_args_list:
             assert "collision" not in str(call)
         for call in flows_logger.error.call_args_list:
@@ -1959,6 +1963,11 @@ class TestAuthServer(TestCase):
         response = self.client.post("/transaction", json=grant_request)
         assert response.status_code == 200
         assert response.json()["interact"]["expires_in"] == 2 * 24 * 3600 + 3600
+        # the stored lifetime is the one sent to the client
+        doc = self.transaction_states.find_one({})
+        assert doc is not None
+        expected = utc_now() + timedelta(seconds=response.json()["interact"]["expires_in"])
+        assert abs(self._aware(doc["expires_at"]) - expected) < timedelta(seconds=5)
 
     def test_continue_reference_is_full_length(self: Self) -> None:
         self._interaction_config()
@@ -2261,6 +2270,461 @@ class TestAuthServer(TestCase):
         response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "invalid_continuation"
+
+    def _start_stale_write_transaction(self: Self, start: list[str] | None = None) -> tuple[str, dict[str, Any]]:
+        """start an interaction, returns (transaction_id, continue response)"""
+        self._interaction_config()
+        grant_request = {
+            "access_token": {"flags": ["bearer"]},
+            "client": {"key": {"proof": "test"}},
+            "interact": {"start": start or ["redirect"]},
+        }
+        response = self.client.post("/transaction", json=grant_request)
+        assert response.status_code == 200
+        transaction_id = response.json()["interact"]["redirect"].split("http://testserver/interaction/redirect/")[1]
+        return transaction_id, response.json()
+
+    def _get_transaction_doc(self: Self, transaction_id: str) -> dict[str, Any]:
+        doc = self.transaction_states.find_one({"transaction_id": transaction_id})
+        assert doc is not None
+        return doc
+
+    @staticmethod
+    def _stale_continuation(snapshot: Mapping[str, Any]) -> AbstractContextManager[Any]:
+        """the continuation request loads snapshot, as if another request changed the transaction after the load"""
+        return patch("auth_server.routers.root._load_continuation_doc", AsyncMock(return_value=snapshot))
+
+    @staticmethod
+    def _stale_interaction(snapshot: Mapping[str, Any]) -> AbstractContextManager[Any]:
+        """the interaction request loads snapshot, as if another request changed the transaction after the load"""
+        return patch(
+            "auth_server.db.transaction_state.TransactionStateDB.get_state_by_transaction_id",
+            AsyncMock(return_value=TransactionState(**snapshot)),
+        )
+
+    def _approve_interaction(self: Self, transaction_id: str) -> None:
+        response = self.client.get(f"/interaction/redirect/{transaction_id}", follow_redirects=False)
+        assert response.status_code == 303
+        self._fake_saml_authentication(transaction_id=transaction_id)
+        response = self._do_consent(transaction_id=transaction_id)
+        assert response.status_code == 200
+        assert "<h1>Interaction finished</h1>" in response.text
+
+    def test_stale_poll_does_not_undo_interaction_start(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction(start=["redirect", "user_code"])
+        continue_response = grant_response["continue"]
+        user_code = grant_response["interact"]["user_code"]
+        # the poll loads the transaction before the browser starts the interaction
+        snapshot = self._get_transaction_doc(transaction_id)
+
+        # the browser starts the interaction, it is bound to the transaction and the user code is used up
+        response = self.client.get(f"/interaction/redirect/{transaction_id}", follow_redirects=False)
+        assert response.status_code == 303
+        started = self._get_transaction_doc(transaction_id)
+        assert started["interaction_session_id"] is not None
+        assert started["interaction_csrf_token"] is not None
+
+        # the poll writes after the browser
+        old_token = continue_response["access_token"]["value"]
+        with self._stale_continuation(snapshot):
+            response = self.client.post(
+                continue_response["uri"], json={}, headers={"Authorization": f"GNAP {old_token}"}
+            )
+        assert response.status_code == 200
+        new_token = response.json()["continue"]["access_token"]["value"]
+        assert new_token != old_token
+        # the response is built from the stored transaction, not the stale copy: the used user code is not returned
+        assert "user_code" not in response.json()["interact"]
+        assert "user_code_uri" not in response.json()["interact"]
+        assert response.json()["interact"]["redirect"] == grant_response["interact"]["redirect"]
+        assert response.json()["continue"]["uri"] == continue_response["uri"]
+
+        doc = self._get_transaction_doc(transaction_id)
+        # the binding of the browser is kept
+        assert doc["interaction_session_id"] == started["interaction_session_id"]
+        assert doc["interaction_csrf_token"] == started["interaction_csrf_token"]
+        # the user code is not restored
+        assert "user_code" not in doc
+        assert "user_code" not in doc["grant_response"]["interact"]
+        assert "user_code_uri" not in doc["grant_response"]["interact"]
+        # the token was rotated
+        assert doc["continue_access_token"] == new_token
+        assert doc["grant_response"]["continue_"]["access_token"]["value"] == new_token
+        # and the used user code does not open the transaction again
+        response = self.client.post("/interaction/code", data={"user_code": user_code}, follow_redirects=False)
+        assert response.status_code == 404
+
+    def test_stale_poll_with_rotated_token_is_rejected(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        old_token = continue_response["access_token"]["value"]
+        snapshot = self._get_transaction_doc(transaction_id)
+
+        # another poll rotates the token first
+        response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {old_token}"})
+        assert response.status_code == 200
+        new_token = response.json()["continue"]["access_token"]["value"]
+
+        # a concurrent poll with the same token loaded the transaction before the rotation
+        with self._stale_continuation(snapshot):
+            response = self.client.post(
+                continue_response["uri"], json={}, headers={"Authorization": f"GNAP {old_token}"}
+            )
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "invalid_continuation"
+        assert "continue" not in response.json()
+        assert self._get_transaction_doc(transaction_id)["continue_access_token"] == new_token
+
+    def test_stale_poll_after_deny_returns_user_denied(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        token = continue_response["access_token"]["value"]
+        snapshot = self._get_transaction_doc(transaction_id)
+
+        # the user denies after the poll loaded the pending transaction
+        self.transaction_states.update_one(
+            {"transaction_id": transaction_id}, {"$set": {"flow_state": FlowState.DENIED.value}}
+        )
+        with self._stale_continuation(snapshot):
+            response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 403
+        assert response.json()["error"]["code"] == "user_denied"
+        assert "continue" not in response.json()
+        # the token was not consumed, so the client can still remove the transaction
+        assert self._get_transaction_doc(transaction_id)["continue_access_token"] == token
+        response = self.client.delete(continue_response["uri"], headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 204
+        assert self.transaction_states.count_documents({}) == 0
+
+    def test_stale_poll_does_not_recreate_revoked_transaction(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        token = continue_response["access_token"]["value"]
+        snapshot = self._get_transaction_doc(transaction_id)
+
+        response = self.client.delete(continue_response["uri"], headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 204
+
+        with self._stale_continuation(snapshot):
+            response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "invalid_continuation"
+        assert self.transaction_states.count_documents({}) == 0
+
+    def test_stale_consent_does_not_undo_rotation(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        response = self.client.get(f"/interaction/redirect/{transaction_id}", follow_redirects=False)
+        assert response.status_code == 303
+        self._fake_saml_authentication(transaction_id=transaction_id)
+        response = self.client.get(f"/interaction/redirect/{transaction_id}")
+        assert response.status_code == 200
+        csrf_token = self._get_csrf_token(response.text)
+        # the consent loads the transaction before a poll rotates the token
+        snapshot = self._get_transaction_doc(transaction_id)
+
+        old_token = continue_response["access_token"]["value"]
+        response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {old_token}"})
+        assert response.status_code == 200
+        new_token = response.json()["continue"]["access_token"]["value"]
+
+        with self._stale_interaction(snapshot):
+            response = self.client.post(
+                f"/interaction/consent/{transaction_id}", data={"csrf_token": csrf_token, "decision": "approve"}
+            )
+        assert response.status_code == 200
+        doc = self._get_transaction_doc(transaction_id)
+        assert doc["flow_state"] == FlowState.APPROVED.value
+        assert doc["continue_access_token"] == new_token
+        assert doc["grant_response"]["continue_"]["access_token"]["value"] == new_token
+
+        # the rotated token finalizes the grant, the old one does not
+        response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {old_token}"})
+        assert response.status_code == 401
+        response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {new_token}"})
+        assert response.status_code == 200
+        assert "access_token" in response.json()
+
+    def test_stale_consent_does_not_recreate_revoked_transaction(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction(
+            start=["redirect"],
+        )
+        continue_response = grant_response["continue"]
+        response = self.client.get(f"/interaction/redirect/{transaction_id}", follow_redirects=False)
+        assert response.status_code == 303
+        self._fake_saml_authentication(transaction_id=transaction_id)
+        response = self.client.get(f"/interaction/redirect/{transaction_id}")
+        assert response.status_code == 200
+        csrf_token = self._get_csrf_token(response.text)
+        snapshot = self._get_transaction_doc(transaction_id)
+
+        token = continue_response["access_token"]["value"]
+        response = self.client.delete(continue_response["uri"], headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 204
+
+        with self._stale_interaction(snapshot):
+            response = self.client.post(
+                f"/interaction/consent/{transaction_id}", data={"csrf_token": csrf_token, "decision": "approve"}
+            )
+        assert response.status_code == 400
+        assert self.transaction_states.count_documents({}) == 0
+
+    def test_stale_consent_does_not_notify_the_client(self: Self) -> None:
+        transaction_id, _ = self._start_interaction(
+            finish={"method": "redirect", "uri": "https://client.example.com/callback", "nonce": "abc123"}
+        )
+        response = self.client.get(f"/interaction/redirect/{transaction_id}", follow_redirects=False)
+        assert response.status_code == 303
+        self._fake_saml_authentication(transaction_id=transaction_id)
+        response = self.client.get(f"/interaction/redirect/{transaction_id}")
+        assert response.status_code == 200
+        csrf_token = self._get_csrf_token(response.text)
+        snapshot = self._get_transaction_doc(transaction_id)
+        # another request decided first
+        self.transaction_states.update_one(
+            {"transaction_id": transaction_id}, {"$set": {"flow_state": FlowState.DENIED.value}}
+        )
+
+        with self._stale_interaction(snapshot):
+            response = self.client.post(
+                f"/interaction/consent/{transaction_id}",
+                data={"csrf_token": csrf_token, "decision": "approve"},
+                follow_redirects=False,
+            )
+        # no redirect to the client
+        assert response.status_code == 400
+        assert self._get_transaction_doc(transaction_id)["flow_state"] == FlowState.DENIED.value
+
+    def test_concurrent_finalize_issues_one_token(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        self._approve_interaction(transaction_id)
+        token = continue_response["access_token"]["value"]
+        # both requests load the approved transaction
+        snapshot = self._get_transaction_doc(transaction_id)
+
+        response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 200
+        assert "access_token" in response.json()
+        finalized = self._get_transaction_doc(transaction_id)
+
+        with self._stale_continuation(snapshot):
+            response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "invalid_continuation"
+        assert "access_token" not in response.json()
+        doc = self._get_transaction_doc(transaction_id)
+        assert doc["token_reference"] == finalized["token_reference"]
+        assert doc["token_management_access_token"] == finalized["token_management_access_token"]
+        assert doc["grant_response"]["access_token"] == finalized["grant_response"]["access_token"]
+
+    def test_late_finalize_does_not_recreate_revoked_transaction(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        self._approve_interaction(transaction_id)
+        token = continue_response["access_token"]["value"]
+        snapshot = self._get_transaction_doc(transaction_id)
+
+        response = self.client.delete(continue_response["uri"], headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 204
+
+        with self._stale_continuation(snapshot):
+            response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 401
+        assert "access_token" not in response.json()
+        assert self.transaction_states.count_documents({}) == 0
+
+    def test_finalize_writes_what_a_full_save_would(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        self._approve_interaction(transaction_id)
+        approved = self._get_transaction_doc(transaction_id)
+        token = continue_response["access_token"]["value"]
+
+        response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 200
+        access_token = response.json()["access_token"]
+        doc = self._get_transaction_doc(transaction_id)
+
+        # rebuild what writing the whole state would have stored: the approved state with the finalized fields
+        expected = TransactionState(**approved)
+        expected.flow_state = FlowState.FINALIZED
+        expected.flow_step = "finalize_transaction"
+        expected.proof_ok = True
+        expected.token_reference = doc["token_reference"]
+        expected.token_management_access_token = doc["token_management_access_token"]
+        expected.grant_response.access_token = AccessTokenResponse(**access_token)
+        expected.grant_response.interact = None
+        expected.grant_response.continue_ = None
+        # the lifetime is counted from now, not added to the stored one
+        assert abs(self._aware(doc["expires_at"]) - (utc_now() + load_config().auth_token_expires_in)) < timedelta(
+            seconds=5
+        )
+        expected.expires_at = doc["expires_at"]
+        assert TransactionState(**doc) == expected
+        assert "interact" not in doc["grant_response"]
+        assert "continue_" not in doc["grant_response"]
+
+    def test_finalize_without_interaction_inserts_the_transaction(self: Self) -> None:
+        response = self.client.post(
+            "/transaction", json={"access_token": {"flags": ["bearer"]}, "client": {"key": {"proof": "test"}}}
+        )
+        assert response.status_code == 200
+        assert "access_token" in response.json()
+        doc = self.transaction_states.find_one({})
+        assert doc is not None
+        assert doc["flow_state"] == FlowState.FINALIZED.value
+        assert (
+            doc["token_management_access_token"] == response.json()["access_token"]["manage"]["access_token"]["value"]
+        )
+        # stored for as long as the access token is valid, counted from now
+        expected = utc_now() + load_config().auth_token_expires_in
+        assert abs(self._aware(doc["expires_at"]) - expected) < timedelta(seconds=5)
+
+    @staticmethod
+    def _aware(dt: datetime) -> datetime:
+        """the test connection is not timezone aware, the stored datetimes are UTC"""
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    def _expire_transaction(self: Self, transaction_id: str) -> datetime:
+        """
+        expire the transaction, as if the TTL monitor has not removed it yet
+
+        The stored expiry stays in the future, so that the TTL monitor can not remove the document during the test,
+        and the clock of the transaction store is moved past it until the end of the test. Returns the stored expiry.
+        """
+        expires_at = self._aware(self._get_transaction_doc(transaction_id)["expires_at"])
+        for target in ("auth_server.db.transaction_state.utc_now", "auth_server.routers.root.utc_now"):
+            patcher = patch(target, return_value=expires_at + timedelta(seconds=1))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return expires_at
+
+    def _authenticated_consent_page(self: Self, transaction_id: str) -> str:
+        """start the interaction and authenticate the user, returns the csrf token of the consent page"""
+        response = self.client.get(f"/interaction/redirect/{transaction_id}", follow_redirects=False)
+        assert response.status_code == 303
+        self._fake_saml_authentication(transaction_id=transaction_id)
+        response = self.client.get(f"/interaction/redirect/{transaction_id}")
+        assert response.status_code == 200
+        return self._get_csrf_token(response.text)
+
+    def test_poll_of_expired_transaction_is_rejected(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        token = continue_response["access_token"]["value"]
+        self._expire_transaction(transaction_id)
+        before = self._get_transaction_doc(transaction_id)
+
+        response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "invalid_continuation"
+        assert self._get_transaction_doc(transaction_id) == before
+
+    def test_finalize_of_expired_transaction_is_rejected(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        self._approve_interaction(transaction_id)
+        token = continue_response["access_token"]["value"]
+        self._expire_transaction(transaction_id)
+        before = self._get_transaction_doc(transaction_id)
+
+        response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "invalid_continuation"
+        assert "access_token" not in response.json()
+        assert self._get_transaction_doc(transaction_id) == before
+
+    def test_consent_of_expired_transaction_is_rejected(self: Self) -> None:
+        transaction_id, _ = self._start_stale_write_transaction()
+        csrf_token = self._authenticated_consent_page(transaction_id)
+        self._expire_transaction(transaction_id)
+        before = self._get_transaction_doc(transaction_id)
+
+        response = self.client.post(
+            f"/interaction/consent/{transaction_id}", data={"csrf_token": csrf_token, "decision": "approve"}
+        )
+        assert response.status_code == 400
+        assert self._get_transaction_doc(transaction_id) == before
+
+    def test_consent_sets_expiry_from_now(self: Self) -> None:
+        transaction_id, _ = self._start_stale_write_transaction()
+        csrf_token = self._authenticated_consent_page(transaction_id)
+        # a stored lifetime shorter than now + transaction_state_expires_in is extended to that, not stacked on it
+        self.transaction_states.update_one(
+            {"transaction_id": transaction_id}, {"$set": {"expires_at": utc_now() + timedelta(seconds=30)}}
+        )
+        response = self.client.post(
+            f"/interaction/consent/{transaction_id}", data={"csrf_token": csrf_token, "decision": "approve"}
+        )
+        assert response.status_code == 200
+        expected = utc_now() + load_config().transaction_state_expires_in
+        assert abs(self._aware(self._get_transaction_doc(transaction_id)["expires_at"]) - expected) < timedelta(
+            seconds=5
+        )
+
+    def test_consent_double_submit(self: Self) -> None:
+        transaction_id, as_nonce = self._start_interaction(
+            finish={"method": "redirect", "uri": "https://client.example.com/callback", "nonce": "abc123"}
+        )
+        csrf_token = self._authenticated_consent_page(transaction_id)
+        consent = {"csrf_token": csrf_token, "decision": "approve"}
+
+        response = self.client.post(f"/interaction/consent/{transaction_id}", data=consent, follow_redirects=False)
+        assert response.status_code == 303
+        location = response.headers["location"]
+
+        # the same decision again gets the same finish redirect
+        response = self.client.post(f"/interaction/consent/{transaction_id}", data=consent, follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == location
+        assert self._get_transaction_doc(transaction_id)["flow_state"] == FlowState.APPROVED.value
+
+        # another decision is rejected
+        response = self.client.post(
+            f"/interaction/consent/{transaction_id}",
+            data={"csrf_token": csrf_token, "decision": "deny"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 400
+        assert self._get_transaction_doc(transaction_id)["flow_state"] == FlowState.APPROVED.value
+
+    def test_consent_double_submit_pushes_once(self: Self) -> None:
+        transaction_id, _ = self._start_interaction(
+            finish={"method": "push", "uri": "https://client.example.com/push", "nonce": "abc123"}
+        )
+        csrf_token = self._authenticated_consent_page(transaction_id)
+        consent = {"csrf_token": csrf_token, "decision": "deny"}
+        with patch("auth_server.routers.interaction.push_interaction_finish", new=AsyncMock()) as push:
+            response = self.client.post(f"/interaction/consent/{transaction_id}", data=consent)
+            assert response.status_code == 200
+            response = self.client.post(f"/interaction/consent/{transaction_id}", data=consent)
+            assert response.status_code == 200
+            assert "<h1>Access denied</h1>" in response.text
+            response = self.client.post(
+                f"/interaction/consent/{transaction_id}", data={"csrf_token": csrf_token, "decision": "approve"}
+            )
+            assert response.status_code == 400
+        push.assert_awaited_once()
+        assert self._get_transaction_doc(transaction_id)["flow_state"] == FlowState.DENIED.value
+
+    def test_finalize_of_transaction_without_continue_access_token(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        self._approve_interaction(transaction_id)
+        token = continue_response["access_token"]["value"]
+        # a broken stored transaction
+        snapshot = self._get_transaction_doc(transaction_id)
+        del snapshot["continue_access_token"]
+
+        with self._stale_continuation(snapshot):
+            response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 500
+        assert response.json()["error"]["description"] == (
+            "stored transaction is broken, it has no continuation access token"
+        )
+        assert "access_token" not in response.json()
+        assert self._get_transaction_doc(transaction_id)["flow_state"] == FlowState.APPROVED.value
 
     def test_token_management_revoke(self: Self) -> None:
         req = GrantRequest(

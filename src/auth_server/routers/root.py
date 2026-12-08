@@ -1,6 +1,5 @@
 import logging
 from collections.abc import Mapping
-from datetime import timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header
@@ -20,7 +19,6 @@ from auth_server.flows import (
     StopTransactionException,
 )
 from auth_server.models.gnap import (
-    ContinueAccessToken,
     ContinueRequest,
     ErrorCode,
     GNAPServiceDiscovery,
@@ -29,6 +27,7 @@ from auth_server.models.gnap import (
     SubjectAssertionFormat,
 )
 from auth_server.models.jose import ECJWK, JWKS, OKPJWK, RSAJWK, SymmetricJWK
+from auth_server.time_utils import utc_now
 from auth_server.utils import get_hex_uuid4, get_signing_key, load_jwks
 
 __author__ = "lundberg"
@@ -239,16 +238,48 @@ async def continue_transaction(
                 status_code=e.status_code, error_code=ErrorCode.INVALID_CONTINUATION, description=e.detail
             )
         # rotate the continuation access token (RFC 9635 5.)
-        flow.state.continue_access_token = get_hex_uuid4()
-        assert flow.state.grant_response.continue_ is not None  # please mypy
-        flow.state.grant_response.continue_.access_token = ContinueAccessToken(value=flow.state.continue_access_token)
+        current_continue_access_token = transaction_state.continue_access_token
+        assert current_continue_access_token is not None  # please mypy, matched in _load_continuation_doc
         transaction_db = await get_transaction_state_db()
         assert transaction_db is not None  # already checked in _load_continuation_doc
-        # rotation must not extend the transaction lifetime - pass a zero delta so expires_at is left as-is
-        # (save() adds expires_in to the existing expires_at; that additive behaviour is relied on by the
-        # initial-save callers, so it is not changed here)
-        await transaction_db.save(flow.state, expires_in=timedelta(0))
-        return flow.state.grant_response
+        # only the token is written, and only if it is still the stored one (does not change the lifetime)
+        rotated_doc = await transaction_db.rotate_continue_access_token(
+            transaction_id=transaction_state.transaction_id,
+            current=current_continue_access_token,
+            new=get_hex_uuid4(),
+        )
+        if rotated_doc is None:
+            # the user may have denied the request after this request loaded the transaction: the token is not rotated
+            # then, so the client can still remove the transaction with it
+            try:
+                current_doc = await transaction_db.get_document_by_continue_access_token(
+                    continue_access_token=current_continue_access_token
+                )
+            except MultipleDocumentsReturned:
+                current_doc = None
+            if (
+                current_doc is not None
+                and current_doc.get("flow_state") == FlowState.DENIED.value
+                and flow.load_state(state=current_doc).expires_at > utc_now()
+            ):
+                raise GNAPErrorException(
+                    status_code=403,
+                    error_code=ErrorCode.USER_DENIED,
+                    description="the user denied the request",
+                )
+            # another continuation request rotated the token first, or the transaction was revoked or has expired
+            logger.error(
+                f"continuation access token of transaction {transaction_state.transaction_id} already used, or the "
+                f"transaction was removed or has expired"
+            )
+            raise GNAPErrorException(
+                status_code=401,
+                error_code=ErrorCode.INVALID_CONTINUATION,
+                description="continuation access token already used",
+            )
+        # respond with the stored transaction, not the copy loaded before the rotation: another request may have
+        # changed it in the meantime, e.g. started the interaction and so removed the single use user code
+        return flow.load_state(state=rotated_doc).grant_response
 
     logger.debug(f"transaction state: {transaction_state.flow_state}. Continuing flow")
     # continue the transaction
