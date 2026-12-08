@@ -2587,10 +2587,18 @@ class TestAuthServer(TestCase):
         return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
     def _expire_transaction(self: Self, transaction_id: str) -> datetime:
-        """expire the transaction, as if the TTL monitor has not removed it yet"""
-        expired_at = utc_now() - timedelta(seconds=1)
-        self.transaction_states.update_one({"transaction_id": transaction_id}, {"$set": {"expires_at": expired_at}})
-        return expired_at
+        """
+        expire the transaction, as if the TTL monitor has not removed it yet
+
+        The stored expiry stays in the future, so that the TTL monitor can not remove the document during the test,
+        and the clock of the transaction store is moved past it until the end of the test. Returns the stored expiry.
+        """
+        expires_at = self._aware(self._get_transaction_doc(transaction_id)["expires_at"])
+        for target in ("auth_server.db.transaction_state.utc_now", "auth_server.routers.root.utc_now"):
+            patcher = patch(target, return_value=expires_at + timedelta(seconds=1))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return expires_at
 
     def _authenticated_consent_page(self: Self, transaction_id: str) -> str:
         """start the interaction and authenticate the user, returns the csrf token of the consent page"""

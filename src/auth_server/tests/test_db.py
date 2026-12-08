@@ -484,12 +484,17 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
         assert abs(value - expected) < timedelta(seconds=5)
 
     async def _expire(self: Self, transaction_id: str) -> datetime:
-        """expire the transaction, as if the TTL monitor has not removed it yet"""
-        expired_at = _ms(utc_now() - timedelta(seconds=1))
-        await self.transaction_state_db._coll.update_one(
-            {"transaction_id": transaction_id}, {"$set": {"expires_at": expired_at}}
-        )
-        return expired_at
+        """
+        expire the transaction, as if the TTL monitor has not removed it yet
+
+        The stored expiry stays in the future, so that the TTL monitor can not remove the document during the test,
+        and the clock of the store is moved past it until the end of the test. Returns the stored expiry.
+        """
+        expires_at = (await self._get_doc(transaction_id))["expires_at"]
+        patcher = patch("auth_server.db.transaction_state.utc_now", return_value=expires_at + timedelta(seconds=1))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return expires_at
 
     async def test_insert_state(self: Self) -> None:
         state = _test_state()

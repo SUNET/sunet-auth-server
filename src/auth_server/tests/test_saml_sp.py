@@ -14,7 +14,7 @@ from os import environ
 from pathlib import Path
 from typing import Any, NoReturn, Self
 from unittest import TestCase, mock
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -468,10 +468,13 @@ class TestSAMLSP(TestCase):
     def test_saml_acs_expired_transaction(self: Self) -> None:
         transaction_id = self.test_transaction_state.transaction_id
         request_id = self._start_authn()
-        # expired, but not yet removed by the TTL monitor
-        expired_at = utc_now() - timedelta(seconds=1)
-        self.transaction_states.update_one({"transaction_id": transaction_id}, {"$set": {"expires_at": expired_at}})
-        response = self._post_saml_response(self._generate_auth_response(request_id, self.saml_response_tpl_success))
+        # expired, but not yet removed by the TTL monitor: the stored expiry stays in the future so that the TTL
+        # monitor can not remove the document during the test, the clock of the transaction store is moved past it
+        expired_at = self._get_transaction_state_by_id(transaction_id).expires_at.replace(tzinfo=UTC)
+        with patch("auth_server.db.transaction_state.utc_now", return_value=expired_at + timedelta(seconds=1)):
+            response = self._post_saml_response(
+                self._generate_auth_response(request_id, self.saml_response_tpl_success)
+            )
         assert response.status_code == 400
         assert response.json()["detail"] == "transaction is not waiting for authentication"
         transaction_state = self._get_transaction_state_by_id(transaction_id)
