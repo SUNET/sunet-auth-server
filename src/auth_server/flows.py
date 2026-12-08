@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from jwcrypto import jwt
 from jwcrypto.common import JWException
 from jwcrypto.jwk import JWK
+from pymongo.errors import DuplicateKeyError
 
 from auth_server.cert_utils import (
     cert_signed_by_ca,
@@ -95,6 +96,11 @@ SUPPORTED_START_METHODS = [
 ]
 SUPPORTED_FINISH_METHODS = [FinishInteractionMethod.REDIRECT, FinishInteractionMethod.PUSH]
 SUPPORTED_KEY_PROOFS = [ProofMethod.MTLS, ProofMethod.JWS, ProofMethod.JWSD, ProofMethod.HTTPSIG]
+
+# attempts to save a new interaction with newly generated references after a unique index collision
+INTERACTION_SAVE_ATTEMPTS = 3
+# fields of the unique indexes that a collision of the generated interaction references can violate
+INTERACTION_REFERENCE_KEYS = ("user_code", "interaction_reference")
 
 
 # Use this to go to next flow
@@ -375,7 +381,9 @@ class CommonFlow(BaseAuthFlow):
         if transaction_state_db is None:
             raise NextFlowException(status_code=400, detail="interaction not supported")
 
-        interaction_response = InteractionResponse(expires_in=self.config.transaction_state_expires_in.seconds)
+        interaction_response = InteractionResponse(
+            expires_in=int(self.config.transaction_state_expires_in.total_seconds())
+        )
         supported_start_methods = SUPPORTED_START_METHODS
         supported_finish_methods = SUPPORTED_FINISH_METHODS
         start_methods = [
@@ -406,7 +414,64 @@ class CommonFlow(BaseAuthFlow):
             interaction_response.redirect = str(
                 self.request.url_for("redirect", transaction_id=self.state.transaction_id)
             )
+        if finish_method is not None:
+            # nonce used to verify finish method redirect and push call
+            interaction_response.finish = get_hex_uuid4(length=24)
+            wait = None  # the client will be notified when the interaction is complete
+        else:
+            wait = 30  # I guess it takes at least 30 seconds for a user to authenticate
+        self.state.continue_access_token = get_hex_uuid4()
+        self.state.flow_state = FlowState.PENDING
+
+        # The user code and interaction reference are unique in the database. A collision makes the save fail with
+        # DuplicateKeyError, all references are then generated again and the save retried.
+        expires_at = self.state.expires_at
+        for attempt in range(1, INTERACTION_SAVE_ATTEMPTS + 1):
+            self._set_interaction_references(
+                interaction_response=interaction_response,
+                start_methods=start_methods,
+                finish_method=finish_method,
+                wait=wait,
+            )
+            try:
+                res = await transaction_state_db.save(self.state, expires_in=self.config.transaction_state_expires_in)
+            except DuplicateKeyError as e:
+                # not the error message, it holds the duplicate value, i.e. another transaction's live user code
+                key_pattern = e.details.get("keyPattern") if e.details else None
+                if not key_pattern or not any(key in key_pattern for key in INTERACTION_REFERENCE_KEYS):
+                    # not a collision of the generated references, generating them again would not help
+                    raise
+                # save adds expires_in to expires_at, undo that before the next attempt
+                self.state.expires_at = expires_at
+                logger.warning(
+                    f"interaction reference collision for transaction {self.state.transaction_id} "
+                    f"(attempt {attempt}/{INTERACTION_SAVE_ATTEMPTS}) on index key {key_pattern}"
+                )
+                continue
+            logger.debug(f"state {self.state} saved: {res}")
+            return self.state.grant_response
+
+        logger.error(
+            f"could not save transaction {self.state.transaction_id}: interaction references collided "
+            f"{INTERACTION_SAVE_ATTEMPTS} times"
+        )
+        # GNAP has no server error code, request_denied is the generic one ("denied for an unspecified reason")
+        raise StopTransactionException(
+            status_code=500,
+            detail="could not start the interaction, please try again",
+            error_code=ErrorCode.REQUEST_DENIED,
+        )
+
+    def _set_interaction_references(
+        self: Self,
+        interaction_response: InteractionResponse,
+        start_methods: list[StartInteractionMethod],
+        finish_method: FinishInteractionMethod | None,
+        wait: int | None,
+    ) -> None:
+        """Generate new references for the interaction and the parts of the grant response that carry them"""
         if StartInteractionMethod.USER_CODE in start_methods or StartInteractionMethod.USER_CODE_URI in start_methods:
+            # typed by the user, so short
             self.state.user_code = get_hex_uuid4(length=8)
             if StartInteractionMethod.USER_CODE in start_methods:
                 interaction_response.user_code = self.state.user_code
@@ -417,34 +482,25 @@ class CommonFlow(BaseAuthFlow):
 
         # finish method can be one or zero
         if finish_method is not None:
-            # nonce used to verify finish method redirect and push call
-            interaction_response.finish = get_hex_uuid4(length=24)
             # use continue url with no continue id as the client will get the interaction reference
             # in the interaction finish
             self.state.interaction_reference = get_hex_uuid4(length=24)
             continue_url = self.request.url_for("continue_transaction")
-            wait = None  # the client will be notified when the interaction is complete
         else:
             # as the client doesn't support interaction finish we have to use the continue reference in the
-            # continue uri
-            self.state.continue_reference = get_hex_uuid4(length=8)
+            # continue uri, it is part of a url and not typed by a user, so use the full length
+            self.state.continue_reference = get_hex_uuid4()
             continue_url = self.request.url_for(
                 "continue_transaction", continue_reference=self.state.continue_reference
             )
-            wait = 30  # I guess it takes at least 30 seconds for a user to authenticate
 
-        self.state.continue_access_token = get_hex_uuid4()
-        continue_response = Continue(
+        assert self.state.continue_access_token is not None  # please mypy
+        self.state.grant_response.continue_ = Continue(
             uri=str(continue_url),
             wait=wait,
             access_token=ContinueAccessToken(value=self.state.continue_access_token),
         )
-        self.state.grant_response.continue_ = continue_response
         self.state.grant_response.interact = interaction_response
-        self.state.flow_state = FlowState.PENDING
-        res = await transaction_state_db.save(self.state, expires_in=self.config.transaction_state_expires_in)
-        logger.debug(f"state {self.state} saved: {res}")
-        return self.state.grant_response
 
     async def handle_subject_response(self: Self) -> GrantResponse | None:
         if self.state.requested_subject is None:

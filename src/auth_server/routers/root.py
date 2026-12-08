@@ -9,6 +9,7 @@ from starlette.responses import Response
 
 from auth_server.config import AuthServerConfig, load_config
 from auth_server.context import ContextRequest, ContextRequestRoute
+from auth_server.db.client import MultipleDocumentsReturned
 from auth_server.db.transaction_state import FlowState, TransactionState, get_transaction_state_db
 from auth_server.errors import GNAPErrorException
 from auth_server.flows import (
@@ -137,16 +138,23 @@ async def _load_continuation_doc(
         )
 
     # load saved transaction state
-    if continue_req is not None and continue_req.interact_ref is not None:
-        transaction_doc = await transaction_db.get_document_by_interaction_reference(
-            interaction_reference=continue_req.interact_ref
-        )
-    elif continue_reference is not None:
-        transaction_doc = await transaction_db.get_document_by_continue_reference(continue_reference=continue_reference)
-    else:
-        transaction_doc = await transaction_db.get_document_by_continue_access_token(
-            continue_access_token=authorization.removeprefix("GNAP ")
-        )
+    try:
+        if continue_req is not None and continue_req.interact_ref is not None:
+            transaction_doc = await transaction_db.get_document_by_interaction_reference(
+                interaction_reference=continue_req.interact_ref
+            )
+        elif continue_reference is not None:
+            transaction_doc = await transaction_db.get_document_by_continue_reference(
+                continue_reference=continue_reference
+            )
+        else:
+            transaction_doc = await transaction_db.get_document_by_continue_access_token(
+                continue_access_token=authorization.removeprefix("GNAP ")
+            )
+    except MultipleDocumentsReturned:
+        # do not guess which transaction the client meant, e.g. a short continue reference stored by an older version
+        logger.error("continuation reference matches more than one transaction")
+        transaction_doc = None
 
     if transaction_doc is None:
         raise GNAPErrorException(
@@ -325,7 +333,11 @@ async def revoke_token(
             status_code=400, error_code=ErrorCode.INVALID_REQUEST, description="token management not supported"
         )
 
-    transaction_doc = await transaction_db.get_document_by_token_reference(token_reference=token_reference)
+    try:
+        transaction_doc = await transaction_db.get_document_by_token_reference(token_reference=token_reference)
+    except MultipleDocumentsReturned:
+        logger.error("token reference matches more than one transaction")
+        transaction_doc = None
     if transaction_doc is None:
         raise GNAPErrorException(status_code=404, error_code=ErrorCode.INVALID_REQUEST, description="token not found")
 

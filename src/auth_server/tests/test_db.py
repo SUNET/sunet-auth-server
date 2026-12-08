@@ -1,7 +1,7 @@
 import asyncio
 import gc
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from contextlib import AbstractContextManager
 from datetime import timedelta
 from typing import Any, Self
@@ -39,7 +39,17 @@ from auth_server.db.transaction_state import (
     TransactionStateDB,
     get_transaction_state_db,
 )
-from auth_server.models.gnap import AccessTokenFlags, AccessTokenRequest, Client, GrantRequest, Key, Proof, ProofMethod
+from auth_server.models.gnap import (
+    AccessTokenFlags,
+    AccessTokenRequest,
+    Client,
+    GrantRequest,
+    InteractionResponse,
+    Key,
+    Proof,
+    ProofMethod,
+    UserCodeURI,
+)
 from auth_server.testing import MongoTemporaryInstance
 from auth_server.time_utils import utc_now
 
@@ -397,6 +407,341 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
         assert stored is not None
         assert stored.expires_at == expires_at_before
 
+    async def test_start_interaction_makes_the_user_code_single_use(self: Self) -> None:
+        state = _test_state()
+        state.flow_state = FlowState.PENDING
+        state.user_code = "abcd1234"
+        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+        assert await self.transaction_state_db.get_state_by_user_code("abcd1234") is not None
+
+        assert await self.transaction_state_db.start_interaction(
+            transaction_id=state.transaction_id, interaction_session_id="session", interaction_csrf_token="csrf"
+        )
+
+        assert await self.transaction_state_db.get_state_by_user_code("abcd1234") is None
+        stored = await self.transaction_state_db.get_state_by_transaction_id(transaction_id=state.transaction_id)
+        assert stored is not None
+        assert stored.user_code is None
+        assert stored.interaction_session_id == "session"
+
+    async def test_start_interaction_removes_the_user_code_from_the_grant_response(self: Self) -> None:
+        state = _test_state()
+        state.flow_state = FlowState.PENDING
+        state.user_code = "abcd1234"
+        state.grant_response.interact = InteractionResponse(
+            redirect="https://example.com/redirect",
+            user_code="abcd1234",
+            user_code_uri=UserCodeURI(code="abcd1234", uri="https://example.com/code"),
+        )
+        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+        doc = await self.transaction_state_db.get_document_by_transaction_id(state.transaction_id)
+        assert doc is not None
+        assert doc["grant_response"]["interact"]["user_code"] == "abcd1234"
+        assert doc["grant_response"]["interact"]["user_code_uri"]["code"] == "abcd1234"
+
+        assert await self.transaction_state_db.start_interaction(
+            transaction_id=state.transaction_id, interaction_session_id="session", interaction_csrf_token="csrf"
+        )
+
+        doc = await self.transaction_state_db.get_document_by_transaction_id(state.transaction_id)
+        assert doc is not None
+        assert "user_code" not in doc
+        assert "user_code" not in doc["grant_response"]["interact"]
+        assert "user_code_uri" not in doc["grant_response"]["interact"]
+        # the rest of the interaction response is kept
+        assert doc["grant_response"]["interact"]["redirect"] == "https://example.com/redirect"
+
+
+class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self: Self) -> None:
+        self.mongo_db = MongoTemporaryInstance.get_instance()
+        self.db_client = AsyncIOMotorClient(self.mongo_db.uri, tz_aware=True)
+        clear_index_states()
+        self.transaction_state_db = await TransactionStateDB.init(db_client=self.db_client)
+
+    async def asyncTearDown(self: Self) -> None:
+        await self.transaction_state_db._drop_whole_collection()
+        self.db_client.close()
+        clear_index_states()
+
+    async def _save(self: Self, **references: str) -> TestState:
+        state = _test_state()
+        for name, value in references.items():
+            setattr(state, name, value)
+        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+        return state
+
+    async def test_duplicate_references_are_rejected(self: Self) -> None:
+        for attr in ("user_code", "interaction_reference"):
+            await self._save(**{attr: f"{attr}-value"})
+            with pytest.raises(DuplicateKeyError):
+                await self._save(**{attr: f"{attr}-value"})
+            assert await self.transaction_state_db.db_count(spec={attr: f"{attr}-value"}) == 1
+
+    async def test_continue_reference_index_is_not_unique(self: Self) -> None:
+        # older versions stored short continue references that may collide, a unique index could not be built
+        await self._save(continue_reference="dup")
+        await self._save(continue_reference="dup")
+        assert await self.transaction_state_db.db_count(spec={"continue_reference": "dup"}) == 2
+        assert "continue-reference" in INDEXES
+        assert "continue-reference" not in REQUIRED_INDEXES
+        current = await self.transaction_state_db._coll.index_information()
+        assert "unique" not in current["continue-reference"]
+        assert current["continue-reference"]["partialFilterExpression"] == {"continue_reference": {"$type": "string"}}
+        # a lookup does not guess between the two
+        with pytest.raises(MultipleDocumentsReturned):
+            await self.transaction_state_db.get_document_by_continue_reference("dup")
+
+    async def test_documents_without_references_do_not_conflict(self: Self) -> None:
+        # the partial indexes only cover string values, missing fields (stored with exclude_none) are not indexed
+        for _ in range(3):
+            await self._save()
+        assert await self.transaction_state_db.db_count() == 3
+
+    async def test_v2_indexes_replace_the_old_ones_on_first_setup(self: Self) -> None:
+        await self.transaction_state_db._drop_whole_collection()
+        clear_index_states()
+        # the old indexes, filtering on a field that does not exist
+        coll = self.transaction_state_db._coll
+        for name, field in (
+            ("unique-interaction-reference", "interaction_reference"),
+            ("unique-user-code", "user_code"),
+        ):
+            await coll.create_index(
+                [(field, 1)], name=name, unique=True, partialFilterExpression={"external_id": {"$type": "string"}}
+            )
+
+        await TransactionStateDB.init(db_client=self.db_client)
+
+        current = await coll.index_information()
+        assert "unique-interaction-reference" not in current
+        assert "unique-user-code" not in current
+        for name in ("unique-interaction-reference-v2", "unique-user-code-v2"):
+            assert name in current
+            assert name in REQUIRED_INDEXES
+            assert current[name]["unique"] is True
+        assert current["unique-user-code-v2"]["partialFilterExpression"] == {"user_code": {"$type": "string"}}
+        assert current["unique-interaction-reference-v2"]["partialFilterExpression"] == {
+            "interaction_reference": {"$type": "string"}
+        }
+
+    async def _drop_unique_indexes(self: Self) -> None:
+        """Drop the unique indexes and forget the setup, as if the data was written by an older version"""
+        for name in ("unique-user-code-v2", "unique-interaction-reference-v2"):
+            await self.transaction_state_db._coll.drop_index(name)
+        clear_index_states()
+
+    async def _save_pending(self: Self, **fields: str) -> TestState:
+        state = _test_state()
+        state.flow_state = FlowState.PENDING
+        for name, value in fields.items():
+            setattr(state, name, value)
+        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+        return state
+
+    async def test_duplicate_references_are_removed_before_the_required_index_is_built(self: Self) -> None:
+        # duplicates left by older code would make the build of the required indexes fail, the migration removes them
+        await self._drop_unique_indexes()
+        dup_user_code = [await self._save_pending(user_code="dup-code") for _ in range(2)]
+        dup_reference = [await self._save_pending(interaction_reference="dup-ref") for _ in range(3)]
+        unique = await self._save_pending(user_code="unique-code", interaction_reference="unique-ref")
+
+        with self.assertLogs("auth_server.db.transaction_state", level="WARNING") as logs:
+            await TransactionStateDB.init(db_client=self.db_client)
+
+        state = get_index_state(self.transaction_state_db, INDEXES)
+        assert state.indexed is True
+        assert state.last_good is True
+        current = await self.transaction_state_db._coll.index_information()
+        assert "unique-user-code-v2" in current
+        assert "unique-interaction-reference-v2" in current
+        assert await self.transaction_state_db.db_count(spec={"user_code": "dup-code"}) == 0
+        assert await self.transaction_state_db.db_count(spec={"interaction_reference": "dup-ref"}) == 0
+        # the transactions themselves are kept
+        for kept in [*dup_user_code, *dup_reference, unique]:
+            assert await self.transaction_state_db.get_document_by_transaction_id(kept.transaction_id) is not None
+        stored = await self.transaction_state_db.get_document_by_transaction_id(unique.transaction_id)
+        assert stored is not None
+        assert stored["user_code"] == "unique-code"
+        assert stored["interaction_reference"] == "unique-ref"
+        # counts only, never the values
+        output = "\n".join(logs.output)
+        assert "removed user_code from 2 transactions sharing 1 duplicated values" in output
+        assert "removed interaction_reference from 3 transactions sharing 1 duplicated values" in output
+        assert "dup-code" not in output
+        assert "dup-ref" not in output
+
+    async def test_user_code_is_removed_from_started_and_finished_transactions(self: Self) -> None:
+        await self._drop_unique_indexes()
+        unstarted = await self._save_pending(user_code="code-unstarted")
+        started = await self._save_pending(user_code="code-started", interaction_session_id="session")
+        finalized = _test_state()
+        finalized.flow_state = FlowState.FINALIZED
+        finalized.user_code = "code-finalized"
+        await self.transaction_state_db.save(state=finalized, expires_in=timedelta(minutes=10))
+
+        with self.assertLogs("auth_server.db.transaction_state", level="WARNING") as logs:
+            await TransactionStateDB.init(db_client=self.db_client)
+
+        for done in (started, finalized):
+            doc = await self.transaction_state_db.get_document_by_transaction_id(done.transaction_id)
+            assert doc is not None
+            assert "user_code" not in doc
+        doc = await self.transaction_state_db.get_document_by_transaction_id(unstarted.transaction_id)
+        assert doc is not None
+        assert doc["user_code"] == "code-unstarted"
+        output = "\n".join(logs.output)
+        assert "removed the user code from 2 started or finished transactions" in output
+        assert "code-started" not in output
+        assert "code-finalized" not in output
+
+    async def _save_with_user_code_in_grant_response(self: Self, state: TestState, user_code: str) -> None:
+        state.user_code = user_code
+        state.grant_response.interact = InteractionResponse(
+            redirect="https://example.com/redirect",
+            user_code=user_code,
+            user_code_uri=UserCodeURI(code=user_code, uri="https://example.com/code"),
+        )
+        await self.transaction_state_db.save(state=state, expires_in=timedelta(minutes=10))
+
+    def _assert_user_code_removed(self: Self, doc: Mapping[str, Any] | None) -> None:
+        assert doc is not None
+        assert "user_code" not in doc
+        assert "user_code" not in doc["grant_response"]["interact"]
+        assert "user_code_uri" not in doc["grant_response"]["interact"]
+        # the rest of the interaction response is kept
+        assert doc["grant_response"]["interact"]["redirect"] == "https://example.com/redirect"
+
+    async def test_migration_removes_the_user_code_from_the_grant_response(self: Self) -> None:
+        await self._drop_unique_indexes()
+        finalized = _test_state()
+        finalized.flow_state = FlowState.FINALIZED
+        await self._save_with_user_code_in_grant_response(finalized, "code-finalized")
+        duplicates = []
+        for _ in range(2):
+            state = _test_state()
+            state.flow_state = FlowState.PENDING
+            await self._save_with_user_code_in_grant_response(state, "dup-code")
+            duplicates.append(state)
+        unstarted = _test_state()
+        unstarted.flow_state = FlowState.PENDING
+        await self._save_with_user_code_in_grant_response(unstarted, "code-unstarted")
+
+        with self.assertLogs("auth_server.db.transaction_state", level="WARNING"):
+            await TransactionStateDB.init(db_client=self.db_client)
+
+        for removed in (finalized, *duplicates):
+            self._assert_user_code_removed(
+                await self.transaction_state_db.get_document_by_transaction_id(removed.transaction_id)
+            )
+        doc = await self.transaction_state_db.get_document_by_transaction_id(unstarted.transaction_id)
+        assert doc is not None
+        assert doc["user_code"] == "code-unstarted"
+        assert doc["grant_response"]["interact"]["user_code"] == "code-unstarted"
+        assert doc["grant_response"]["interact"]["user_code_uri"]["code"] == "code-unstarted"
+
+    async def test_migration_only_matches_string_user_codes(self: Self) -> None:
+        # the migration filters on $type string, like the partial filter of the user code index
+        await self._drop_unique_indexes()
+        coll = self.transaction_state_db._coll
+        await coll.insert_one({"transaction_id": "string-code", "flow_state": "finalized", "user_code": "old-code"})
+        await coll.insert_one({"transaction_id": "null-code", "flow_state": "finalized", "user_code": None})
+
+        with self.assertLogs("auth_server.db.transaction_state", level="WARNING") as logs:
+            await TransactionStateDB.init(db_client=self.db_client)
+
+        doc = await self.transaction_state_db.get_document_by_transaction_id("string-code")
+        assert doc is not None
+        assert "user_code" not in doc
+        # not indexed and not usable as a user code, left as is
+        doc = await self.transaction_state_db.get_document_by_transaction_id("null-code")
+        assert doc is not None
+        assert doc["user_code"] is None
+        assert "removed the user code from 1 started or finished transactions" in "\n".join(logs.output)
+
+    async def test_migration_runs_on_recheck_and_is_idempotent(self: Self) -> None:
+        state = get_index_state(self.transaction_state_db, INDEXES)
+        # an old instance drops the unique index (unknown to it) and writes documents without it
+        await self.transaction_state_db._coll.drop_index("unique-user-code-v2")
+        await self.transaction_state_db._coll.insert_many(
+            [
+                {"transaction_id": "old", "flow_state": "finalized", "user_code": "old-code"},
+                {"transaction_id": "dup-1", "flow_state": "pending", "user_code": "dup-code"},
+                {"transaction_id": "dup-2", "flow_state": "pending", "user_code": "dup-code"},
+            ]
+        )
+        with _frozen_time(state.next_setup_at + 1):
+            await TransactionStateDB.init(db_client=self.db_client)
+        for transaction_id in ("old", "dup-1", "dup-2"):
+            doc = await self.transaction_state_db.get_document_by_transaction_id(transaction_id)
+            assert doc is not None
+            assert "user_code" not in doc
+        assert "unique-user-code-v2" in await self.transaction_state_db._coll.index_information()
+        # nothing left to migrate, nothing logged
+        clear_index_states()
+        with self.assertNoLogs("auth_server.db.transaction_state", level="WARNING"):
+            await TransactionStateDB.init(db_client=self.db_client)
+
+    async def test_migration_skipped_while_unique_indexes_exist(self: Self) -> None:
+        state = get_index_state(self.transaction_state_db, INDEXES)
+        with (
+            patch.object(TransactionStateDB, "_remove_used_user_codes") as mock_used,
+            patch.object(TransactionStateDB, "_remove_duplicates") as mock_duplicates,
+            _frozen_time(state.next_setup_at + 1),
+        ):
+            await TransactionStateDB.init(db_client=self.db_client)
+        mock_used.assert_not_called()
+        mock_duplicates.assert_not_called()
+
+    async def test_failing_migration_with_missing_index_fails_closed(self: Self) -> None:
+        state = get_index_state(self.transaction_state_db, INDEXES)
+        assert state.last_good
+        # an old instance dropped the index, and the migration that has to run before it is rebuilt fails
+        await self.transaction_state_db._coll.drop_index("unique-user-code-v2")
+        with (
+            patch.object(
+                TransactionStateDB, "_remove_duplicates", side_effect=OperationFailure("not authorized", code=13)
+            ),
+            _frozen_time(state.next_setup_at + 1),
+            pytest.raises(OperationFailure),
+        ):
+            await TransactionStateDB.init(db_client=self.db_client)
+        assert not state.last_good
+        assert "unique-user-code-v2" in state.required_failed
+        # during the back-off the store is refused
+        with _frozen_time(state.next_setup_at - 1), pytest.raises(RuntimeError):
+            await TransactionStateDB.init(db_client=self.db_client)
+
+    async def test_code_shared_by_started_and_pending_transaction_is_removed_from_both(self: Self) -> None:
+        state = get_index_state(self.transaction_state_db, INDEXES)
+        await self.transaction_state_db._coll.drop_index("unique-user-code-v2")
+        await self.transaction_state_db._coll.insert_many(
+            [
+                {"transaction_id": "started", "flow_state": "finalized", "user_code": "shared"},
+                {"transaction_id": "pending", "flow_state": "pending", "user_code": "shared"},
+            ]
+        )
+        with _frozen_time(state.next_setup_at + 1):
+            await TransactionStateDB.init(db_client=self.db_client)
+        # the old code must not open the other transaction
+        assert await self.transaction_state_db.get_state_by_user_code("shared") is None
+        for transaction_id in ("started", "pending"):
+            doc = await self.transaction_state_db.get_document_by_transaction_id(transaction_id)
+            assert doc is not None
+            assert "user_code" not in doc
+
+    async def test_migration_only_for_the_missing_index(self: Self) -> None:
+        state = get_index_state(self.transaction_state_db, INDEXES)
+        await self.transaction_state_db._coll.drop_index("unique-interaction-reference-v2")
+        with (
+            patch.object(TransactionStateDB, "_remove_used_user_codes") as mock_used,
+            patch.object(TransactionStateDB, "_remove_duplicates") as mock_duplicates,
+            _frozen_time(state.next_setup_at + 1),
+        ):
+            await TransactionStateDB.init(db_client=self.db_client)
+        mock_used.assert_not_called()
+        mock_duplicates.assert_called_once_with("interaction_reference")
+
 
 class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
     async def asyncSetUp(self: Self) -> None:
@@ -593,6 +938,10 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
             )
         assert calls == 1
         assert all(isinstance(result, RuntimeError) for result in results)
+
+    def test_recheck_interval(self: Self) -> None:
+        # short, so that required indexes dropped by an old instance during a rolling deploy are recreated quickly
+        assert INDEX_RECHECK_INTERVAL == 60.0
 
     async def test_recheck_recreates_dropped_index(self: Self) -> None:
         original = BaseDB.setup_indexes
@@ -813,7 +1162,12 @@ class TestTransactionStateDBIndexSetup(IsolatedAsyncioTestCase):
 
     async def test_required_indexes_derived_from_indexes(self: Self) -> None:
         assert REQUIRED_INDEXES == frozenset(
-            {"auto-discard", "unique-transaction-id", "unique-interaction-reference", "unique-user-code"}
+            {
+                "auto-discard",
+                "unique-transaction-id",
+                "unique-interaction-reference-v2",
+                "unique-user-code-v2",
+            }
         )
         assert REQUIRED_INDEXES <= set(INDEXES)
 
