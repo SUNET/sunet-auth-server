@@ -1,6 +1,7 @@
 __author__ = "lundberg"
 
 import logging
+import re
 import unicodedata
 from collections.abc import Sequence
 from hmac import compare_digest
@@ -226,15 +227,23 @@ class ClientDisplaySummary(BaseModel):
 # processing browsers use, so the host we show could differ from the host the browser connects to
 _IDNA_DEVIATION_CHARS = {"\u00df", "\u03c2", "\u200c", "\u200d"}
 
+# what a host may look like after IDNA encoding, a DNS name or an IPv6 literal, nameprep maps some unicode characters
+# to ASCII punctuation (e.g. fullwidth \uff3c to a backslash) which browsers would treat as part of the uri structure
+_ASCII_DNS_HOST_RE = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
+_ASCII_IPV6_HOST_RE = re.compile(r"[0-9a-f:.]*:[0-9a-f:.]*")
+
 
 def _ascii_host(hostname: str) -> str | None:
     """the lowercase ASCII (punycode) form of hostname, None if it can not be encoded"""
     if any(c in _IDNA_DEVIATION_CHARS for c in hostname.lower()):
         return None
     try:
-        return hostname.encode("idna").decode("ascii").lower()
+        host = hostname.encode("idna").decode("ascii").lower()
     except UnicodeError:
         return None
+    if not (_ASCII_DNS_HOST_RE.fullmatch(host) or _ASCII_IPV6_HOST_RE.fullmatch(host)):
+        return None
+    return host
 
 
 def _host_with_port(host: str, port: int | None) -> str:
@@ -290,6 +299,10 @@ def _logo_domain_allowed(host: str, allowed_domains: Sequence[str]) -> bool:
     match an ASCII lowercase host against allowed domains, "*.example.org" matches any subdomain of example.org but
     not example.org itself, "example.org" only matches example.org
     """
+    normalized_host = _ascii_host(host)
+    if normalized_host is None:
+        return False
+    host = normalized_host
     for entry in allowed_domains:
         entry = entry.strip()
         wildcard = entry.startswith("*.")

@@ -3205,6 +3205,10 @@ class TestClientDisplaySummary(TestCase):
             "https://a\u200db.example/",
             "https://a\u200cb.example/",
             "https://app.example.com/\\path",
+            # nameprep maps fullwidth characters to ASCII uri delimiters
+            "https://attacker.example\uff3c.sunet.se/logo.png",
+            "https://attacker.example\uff05.sunet.se/logo.png",
+            "https://attacker.example\uff05252e.sunet.se/",
             "https://app.example.com:99999/",
             "https://app.example.com:port/",
             "https://[invalid",
@@ -3231,6 +3235,10 @@ class TestClientDisplaySummary(TestCase):
         assert _logo_domain_allowed("cdn.app.example.com", exact) is False
         assert _logo_domain_allowed("example.com", exact) is False
         assert _logo_domain_allowed("cdn.sunet.se", []) is False
+        # hosts that are not plain DNS names after IDNA encoding never match
+        assert _logo_domain_allowed("attacker.example\uff3c.sunet.se", default) is False
+        assert _logo_domain_allowed("attacker.example\\.sunet.se", default) is False
+        assert _logo_domain_allowed("attacker.example%.sunet.se", default) is False
         # config entries are normalized
         assert _logo_domain_allowed("cdn.sunet.se", ["*.SUNET.se"]) is True
         idn_host = "\u0435duid.se".encode("idna").decode("ascii")
