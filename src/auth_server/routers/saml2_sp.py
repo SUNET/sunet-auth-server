@@ -68,6 +68,7 @@ templates = Jinja2Templates(directory=str(Path(__file__).with_name("templates"))
     "/sp/authn/{transaction_id}",
     responses={
         400: {"description": "SAML authentication not configured or no IdP requested"},
+        404: {"description": "Transaction not found or expired"},
         **RESPONSE_UNAVAILABLE,
     },
 )
@@ -111,6 +112,7 @@ async def authenticate(
     "/sp/discovery-response",
     responses={
         400: {"description": "Bad discovery service response, unknown target or IdP not allowed or not found"},
+        404: {"description": "Transaction not found or expired"},
         **RESPONSE_UNAVAILABLE,
     },
 )
