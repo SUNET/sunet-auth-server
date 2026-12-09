@@ -2,13 +2,14 @@ __author__ = "lundberg"
 
 import logging
 import re
+import secrets
 import unicodedata
 from collections.abc import Sequence
 from hmac import compare_digest
 from time import monotonic
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from fastapi import APIRouter, BackgroundTasks, Form, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Cookie, Form, HTTPException
 from pydantic import BaseModel, ConfigDict
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -27,6 +28,8 @@ logger = logging.getLogger(__name__)
 interaction_router = APIRouter(route_class=ContextRequestRoute, prefix="/interaction")
 
 INTERACTION_SESSION_COOKIE_PREFIX = "interaction_session_"
+USER_CODE_CSRF_COOKIE = "user_code_csrf"
+USER_CODE_CSRF_MAX_AGE = 3600  # seconds
 MAX_CLIENT_NAME_LENGTH = 100
 MAX_CLIENT_URI_LENGTH = 2048
 
@@ -422,9 +425,27 @@ def _client_display_summary(
     return ClientDisplaySummary(name=name, uri=uri, uri_host=uri_host, logo_uri=logo_uri)
 
 
+def _user_code_form(request: ContextRequest, csrf_token: str, set_cookie: bool = False) -> Response:
+    response = templates.TemplateResponse(
+        request=request, name="user_code.jinja2", context={"request": request, "csrf_token": csrf_token}
+    )
+    if set_cookie:
+        # the form is posted from a page on this site, so a cross site page can neither read nor send this pair
+        response.set_cookie(
+            key=USER_CODE_CSRF_COOKIE,
+            value=csrf_token,
+            max_age=USER_CODE_CSRF_MAX_AGE,
+            path=f"{load_config().application_root}/interaction",
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https",
+        )
+    return response
+
+
 @interaction_router.get("/code")
 async def user_code_input(request: ContextRequest) -> Response:
-    return templates.TemplateResponse(request=request, name="user_code.jinja2", context={"request": request})
+    return _user_code_form(request, csrf_token=secrets.token_urlsafe(32), set_cookie=True)
 
 
 ATTEMPT_DB_ERROR_LOG_INTERVAL = 60.0  # seconds between logged errors of the failed attempt store
@@ -485,11 +506,22 @@ async def _release_user_code_attempt(ip: str, reservation: Reservation | None) -
     "/code",
     responses={
         400: {"description": "Interaction not supported"},
+        403: {"description": "Invalid csrf token"},
         404: {"description": "Transaction not found"},
         429: {"description": "Too many failed attempts from this client, see the Retry-After header"},
     },
 )
-async def user_code_finish(request: ContextRequest, user_code: str | None = Form(...)) -> Response:
+async def user_code_finish(
+    request: ContextRequest,
+    user_code: str | None = Form(...),
+    csrf_token: str | None = Form(None),
+    csrf_cookie: str | None = Cookie(None, alias=USER_CODE_CSRF_COOKIE),
+) -> Response:
+    # a cross site page must not be able to spend the budget of a victim, so this is checked before anything is counted
+    if not csrf_token or not csrf_cookie or not compare_digest(csrf_token.encode(), csrf_cookie.encode()):
+        logger.info("invalid csrf token in user code request")
+        raise HTTPException(status_code=403, detail="invalid csrf token")
+
     transaction_db = await get_transaction_state_db()
     if transaction_db is None:
         # if there is no database available no requests should get here
@@ -500,7 +532,7 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
 
     if user_code is None:
         # TODO: show error in template
-        return templates.TemplateResponse(request=request, name="user_code.jinja2", context={"request": request})
+        return _user_code_form(request, csrf_token=csrf_token)
 
     # normalize user code
     # the AS MUST transform the input string remove invalid characters
@@ -508,7 +540,7 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
     user_code = "".join(user_code.split()).lower()
     if not user_code.isalnum():
         # TODO: show error in template
-        return templates.TemplateResponse(request=request, name="user_code.jinja2", context={"request": request})
+        return _user_code_form(request, csrf_token=csrf_token)
 
     reservation = await _reserve_user_code_attempt(ip) if ip is not None else None
 

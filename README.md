@@ -317,6 +317,12 @@ reservation is given back when the code matches a transaction (a success, or a c
 requests do not look the code up and are not counted, and a successful attempt does not reset the counter. IPv6
 clients are counted per /64. If MongoDB is unavailable the limiter fails open and logs an error (at most once per minute).
 
+The form is protected by a CSRF token (hidden field plus cookie). A request without a matching pair gets `403` before
+the attempt is reserved, so it is never counted and a page on another site can not spend the budget of a visitor.
+
+Trade-off: everyone behind one address (NAT, a campus, or one IPv6 /64) shares one budget, and a typo counts as a
+failure. Size `user_code_max_failures_per_ip` (default 30) for the largest NAT in front of the service.
+
 The client IP is taken from `X-Forwarded-For`, using the overwrite model: the proxy must REPLACE the header with the
 address it saw, so the header has exactly `user_code_client_ip_hops` values and the client is the first one. `1`
 (default) means exactly one value. Use `2` if the inner haproxy also has `option forwardfor` and so appends the address
@@ -462,7 +468,9 @@ Continuing a denied transaction fails with `403` and the GNAP error code `user_d
 
 **GET** / **POST** `/interaction/code`
 
-Show and submit the user code for the `user_code` / `user_code_uri` interaction start modes. A valid code
+Show and submit the user code for the `user_code` / `user_code_uri` interaction start modes. The GET form carries a
+CSRF token in a hidden `csrf_token` field and sets the same token in the `user_code_csrf` cookie. The POST needs
+both (form field `user_code` and `csrf_token`, plus the cookie) or it fails with `403`. A valid code
 redirects to `/interaction/redirect/{transaction_id}`.
 
 ### Health Check

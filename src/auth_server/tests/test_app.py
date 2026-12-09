@@ -1975,7 +1975,9 @@ class TestAuthServer(TestCase):
         assert '<label for="user-code">Input your code</label>' in response.text
 
         response = self.client.post(
-            "/interaction/code", data={"user_code": interaction_response["user_code"]}, follow_redirects=False
+            "/interaction/code",
+            data={"user_code": interaction_response["user_code"], "csrf_token": self._csrf_token(response)},
+            follow_redirects=False,
         )
         assert response.status_code == 303
 
@@ -2015,7 +2017,10 @@ class TestAuthServer(TestCase):
 
         response = self.client.post(
             "/interaction/code",
-            data={"user_code": interaction_response["user_code_uri"]["code"]},
+            data={
+                "user_code": interaction_response["user_code_uri"]["code"],
+                "csrf_token": self._csrf_token(response),
+            },
             follow_redirects=False,
         )
         assert response.status_code == 303
@@ -2046,11 +2051,87 @@ class TestAuthServer(TestCase):
         assert response.status_code == 200
         return response.json()["interact"]["user_code"]
 
+    @staticmethod
+    def _csrf_token(response: httpx.Response) -> str:
+        match = re.search(r'<input type="hidden" name="csrf_token" value="([^"]+)">', response.text)
+        assert match is not None
+        return match.group(1)
+
     def _post_user_code(self: Self, user_code: str, ip: str | None = "8.8.8.8") -> httpx.Response:
         headers = {"X-Forwarded-For": ip} if ip is not None else {}
+        # the GET sets the csrf cookie in the client and returns the matching token
+        csrf_token = self._csrf_token(self.client.get("/interaction/code"))
         return self.client.post(
-            "/interaction/code", data={"user_code": user_code}, headers=headers, follow_redirects=False
+            "/interaction/code",
+            data={"user_code": user_code, "csrf_token": csrf_token},
+            headers=headers,
+            follow_redirects=False,
         )
+
+    def test_user_code_form_has_csrf_token_and_cookie(self: Self) -> None:
+        self._interaction_config()
+        response = self.client.get("/interaction/code")
+        assert response.status_code == 200
+        token = self._csrf_token(response)
+        assert self.client.cookies.get("user_code_csrf") == token
+        set_cookie = response.headers["set-cookie"].lower()
+        assert "httponly" in set_cookie
+        assert "samesite=lax" in set_cookie
+        assert "path=/interaction" in set_cookie
+        assert token != self._csrf_token(self.client.get("/interaction/code"))
+
+    def test_user_code_invalid_csrf_is_not_counted_or_looked_up(self: Self) -> None:
+        self._interaction_config()
+        user_code = self._new_user_code()
+        token = self._csrf_token(self.client.get("/interaction/code"))
+        headers = {"X-Forwarded-For": "7.7.7.7"}
+        lookup = AsyncMock()
+        with patch.object(TransactionStateDB, "get_state_by_user_code", lookup):
+            # no token
+            response = self.client.post(
+                "/interaction/code", data={"user_code": user_code}, headers=headers, follow_redirects=False
+            )
+            assert response.status_code == 403
+            # mismatching token
+            response = self.client.post(
+                "/interaction/code",
+                data={"user_code": user_code, "csrf_token": token + "x"},
+                headers=headers,
+                follow_redirects=False,
+            )
+            assert response.status_code == 403
+            # no cookie
+            self.client.cookies.clear()
+            response = self.client.post(
+                "/interaction/code",
+                data={"user_code": user_code, "csrf_token": token},
+                headers=headers,
+                follow_redirects=False,
+            )
+            assert response.status_code == 403
+            # a cookie without a token in the form
+            self.client.cookies.set("user_code_csrf", token, path="/interaction")
+            response = self.client.post(
+                "/interaction/code", data={"user_code": user_code}, headers=headers, follow_redirects=False
+            )
+            assert response.status_code == 403
+        lookup.assert_not_awaited()
+        assert self.user_code_attempts.count_documents({}) == 0
+
+    def test_user_code_rerendered_form_has_valid_token(self: Self) -> None:
+        self._interaction_config()
+        token = self._csrf_token(self.client.get("/interaction/code"))
+        user_code = self._new_user_code()
+        response = self.client.post(
+            "/interaction/code", data={"user_code": "not alnum!", "csrf_token": token}, follow_redirects=False
+        )
+        assert response.status_code == 200
+        new_token = self._csrf_token(response)
+        assert new_token == token
+        response = self.client.post(
+            "/interaction/code", data={"user_code": user_code, "csrf_token": new_token}, follow_redirects=False
+        )
+        assert response.status_code == 303
 
     def _fail_user_code(self: Self, count: int, ip: str = "8.8.8.8") -> None:
         for _ in range(count):
@@ -2166,7 +2247,19 @@ class TestAuthServer(TestCase):
 
         with patch.object(TransactionStateDB, "get_state_by_user_code", counting):
             with ThreadPoolExecutor(max_workers=16) as pool:
-                responses = list(pool.map(lambda i: self._post_user_code(f"nope{i}"), range(50)))
+                # one token for all requests, a new form would replace the cookie of the others
+                csrf_token = self._csrf_token(self.client.get("/interaction/code"))
+                responses = list(
+                    pool.map(
+                        lambda i: self.client.post(
+                            "/interaction/code",
+                            data={"user_code": f"nope{i}", "csrf_token": csrf_token},
+                            headers={"X-Forwarded-For": "8.8.8.8"},
+                            follow_redirects=False,
+                        ),
+                        range(50),
+                    )
+                )
         assert len(lookups) == max_failures
         assert sorted(r.status_code for r in responses).count(404) == max_failures
         assert sorted(r.status_code for r in responses).count(429) == 50 - max_failures
@@ -2366,12 +2459,12 @@ class TestAuthServer(TestCase):
         }
         response = self.client.post("/transaction", json=grant_request)
         user_code = response.json()["interact"]["user_code"]
-        response = self.client.post("/interaction/code", data={"user_code": user_code}, follow_redirects=False)
+        response = self._post_user_code(user_code, ip=None)
         assert response.status_code == 303
         response = self.client.get(response.headers["location"], follow_redirects=False)
         assert response.status_code == 303
         # the interaction is started, the code can not be used again
-        response = self.client.post("/interaction/code", data={"user_code": user_code}, follow_redirects=False)
+        response = self._post_user_code(user_code, ip=None)
         assert response.status_code == 404
 
     def _insert_duplicates(self: Self, **fields: str) -> None:
@@ -2386,7 +2479,7 @@ class TestAuthServer(TestCase):
         self._insert_duplicates(user_code="abcd1234")
         # the index setup would fail on the duplicates, skip it
         with patch("auth_server.db.transaction_state.ensure_indexes", AsyncMock()):
-            response = self.client.post("/interaction/code", data={"user_code": "abcd1234"}, follow_redirects=False)
+            response = self._post_user_code("abcd1234", ip=None)
         assert response.status_code == 404
 
     def test_duplicate_continuation_references_give_404(self: Self) -> None:
@@ -2727,7 +2820,7 @@ class TestAuthServer(TestCase):
         assert doc["continue_access_token"] == new_token
         assert doc["grant_response"]["continue_"]["access_token"]["value"] == new_token
         # and the used user code does not open the transaction again
-        response = self.client.post("/interaction/code", data={"user_code": user_code}, follow_redirects=False)
+        response = self._post_user_code(user_code, ip=None)
         assert response.status_code == 404
 
     def test_stale_poll_with_rotated_token_is_rejected(self: Self) -> None:
@@ -3115,7 +3208,7 @@ class TestAuthServer(TestCase):
         self._expire_transaction(transaction_id)
         before = self._get_transaction_doc(transaction_id)
 
-        response = self.client.post("/interaction/code", data={"user_code": user_code}, follow_redirects=False)
+        response = self._post_user_code(user_code, ip=None)
         assert response.status_code == 404
         assert response.json()["detail"] == "transaction not found"
         assert self._get_transaction_doc(transaction_id) == before
@@ -3136,14 +3229,14 @@ class TestAuthServer(TestCase):
                 transaction_id, user_code = self._start_user_code_transaction()
                 self.transaction_states.update_one({"transaction_id": transaction_id}, {"$set": fields})
 
-                response = self.client.post("/interaction/code", data={"user_code": user_code}, follow_redirects=False)
+                response = self._post_user_code(user_code, ip=None)
                 assert response.status_code == 404
                 assert response.json()["detail"] == "transaction not found"
                 assert self._get_transaction_doc(transaction_id)["user_code"] == user_code
 
     def test_user_code_of_pending_transaction(self: Self) -> None:
         transaction_id, user_code = self._start_user_code_transaction()
-        response = self.client.post("/interaction/code", data={"user_code": user_code.upper()}, follow_redirects=False)
+        response = self._post_user_code(user_code.upper(), ip=None)
         assert response.status_code == 303
         assert response.headers["location"] == f"http://testserver/interaction/redirect/{transaction_id}"
 

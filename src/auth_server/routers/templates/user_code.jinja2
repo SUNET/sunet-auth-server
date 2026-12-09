@@ -5,6 +5,7 @@
     <p class="lead">Enter the code shown by the application you are trying to use.</p>
 
     <form action="" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <div class="field">
             <h2><label for="user-code">Input your code</label></h2>
             <input type="text" id="user-code" name="user_code" autocomplete="off" autocapitalize="off"
