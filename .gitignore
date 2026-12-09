@@ -143,3 +143,6 @@ scripts/*.p12
 scripts/*.pem
 scripts/*.jwks
 scripts/*.jws
+
+# git worktrees
+.worktrees
