@@ -1,27 +1,31 @@
 __author__ = "lundberg"
 
 import logging
+import re
+import unicodedata
+from collections.abc import Sequence
 from hmac import compare_digest
-from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, BackgroundTasks, Form, HTTPException
+from pydantic import BaseModel, ConfigDict
 from starlette.responses import HTMLResponse, RedirectResponse, Response
-from starlette.templating import Jinja2Templates
 
 from auth_server.config import load_config
 from auth_server.context import ContextRequest, ContextRequestRoute
 from auth_server.db.client import MultipleDocumentsReturned
 from auth_server.db.transaction_state import FlowState, TransactionState, get_transaction_state_db
-from auth_server.models.gnap import FinishInteractionMethod, HashMethod
+from auth_server.models.gnap import Client, FinishInteractionMethod, HashMethod
+from auth_server.templating import templates
 from auth_server.utils import get_hex_uuid4, get_interaction_hash, push_interaction_finish
 
 logger = logging.getLogger(__name__)
 
 interaction_router = APIRouter(route_class=ContextRequestRoute, prefix="/interaction")
-templates = Jinja2Templates(directory=str(Path(__file__).with_name("templates")))
 
 INTERACTION_SESSION_COOKIE_PREFIX = "interaction_session_"
+MAX_CLIENT_NAME_LENGTH = 100
+MAX_CLIENT_URI_LENGTH = 2048
 
 
 def _interaction_session_cookie_name(transaction_id: str) -> str:
@@ -82,6 +86,14 @@ async def redirect(request: ContextRequest, transaction_id: str) -> Response:
         response: Response = RedirectResponse(redirect_url, status_code=303)
     else:
         # the user is authenticated, ask them to approve the request before the transaction is approved
+        try:
+            client_display = _client_display_summary(
+                transaction_state, logo_allowed_domains=load_config().client_logo_allowed_domains
+            )
+        except Exception:
+            # client provided display data must never break the consent page
+            logger.exception(f"failed to summarize client display for transaction {transaction_state.transaction_id}")
+            client_display = None
         response = templates.TemplateResponse(
             request=request,
             name="consent.jinja2",
@@ -91,6 +103,7 @@ async def redirect(request: ContextRequest, transaction_id: str) -> Response:
                 "csrf_token": transaction_state.interaction_csrf_token,
                 "requested_access": transaction_state.requested_access,
                 "requested_subject": _requested_subject_summary(transaction_state),
+                "client_display": client_display,
             },
         )
 
@@ -199,6 +212,211 @@ def _requested_subject_summary(transaction_state: TransactionState) -> list[str]
     if requested_subject.assertion_formats:
         summary.extend(assertion_format.value for assertion_format in requested_subject.assertion_formats)
     return summary
+
+
+class ClientDisplaySummary(BaseModel):
+    """client provided display data, sanitized for the consent screen"""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str | None = None
+    uri: str | None = None
+    uri_host: str | None = None
+    logo_uri: str | None = None
+
+
+# IDNA2003, used by the python idna codec, maps these characters differently than the UTS #46 non-transitional
+# processing browsers use, so the host we show could differ from the host the browser connects to
+_IDNA_DEVIATION_CHARS = {"\u00df", "\u03c2", "\u200c", "\u200d"}
+
+# what a host may look like after IDNA encoding, a DNS name or an IPv6 literal, nameprep maps some unicode characters
+# to ASCII punctuation (e.g. fullwidth \uff3c to a backslash) which browsers would treat as part of the uri structure
+_ASCII_DNS_HOST_RE = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*")
+_ASCII_IPV6_HOST_RE = re.compile(r"[0-9a-f:.]*:[0-9a-f:.]*")
+
+
+def _ascii_host(hostname: str) -> str | None:
+    """the lowercase ASCII (punycode) form of hostname, None if it can not be encoded"""
+    if any(c in _IDNA_DEVIATION_CHARS for c in hostname.lower()):
+        return None
+    try:
+        host = hostname.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    if not (_ASCII_DNS_HOST_RE.fullmatch(host) or _ASCII_IPV6_HOST_RE.fullmatch(host)):
+        return None
+    return host
+
+
+def _host_with_port(host: str, port: int | None) -> str:
+    if ":" in host:
+        # IPv6 literal
+        host = f"[{host}]"
+    if port is not None:
+        return f"{host}:{port}"
+    return host
+
+
+def _safe_https_uri(uri: str | None) -> str | None:
+    """
+    return uri, with the host in lowercase ASCII (punycode) form, if it is a plain https uri that is safe to use as a
+    link or image source, otherwise None
+    """
+    if not isinstance(uri, str) or len(uri) > MAX_CLIENT_URI_LENGTH:
+        return None
+    # no ASCII control characters or whitespace, browsers strip some of them which can hide the real scheme
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in uri):
+        return None
+    # browsers treat a backslash as a slash in https uris, python does not
+    if "\\" in uri:
+        return None
+    try:
+        parts = urlsplit(uri)
+        if parts.scheme.lower() != "https" or not parts.hostname:
+            return None
+        if parts.username is not None or parts.password is not None:
+            return None
+        port = parts.port
+    except ValueError:
+        return None
+    # no percent encoded hosts, browsers decode them while python does not, userinfo is already rejected above
+    if "%" in parts.netloc:
+        return None
+    host = _ascii_host(parts.hostname)
+    if not host:
+        return None
+    return parts._replace(scheme="https", netloc=_host_with_port(host, port)).geturl()
+
+
+def _uri_host(uri: str) -> str | None:
+    """host, and port if set, of a uri returned by _safe_https_uri"""
+    parts = urlsplit(uri)
+    if parts.hostname is None:
+        return None
+    return _host_with_port(parts.hostname, parts.port)
+
+
+def _logo_domain_allowed(host: str, allowed_domains: Sequence[str]) -> bool:
+    """
+    match an ASCII lowercase host against allowed domains, "*.example.org" matches any subdomain of example.org but
+    not example.org itself, "example.org" only matches example.org
+    """
+    normalized_host = _ascii_host(host)
+    if normalized_host is None:
+        return False
+    host = normalized_host
+    for entry in allowed_domains:
+        entry = entry.strip()
+        wildcard = entry.startswith("*.")
+        if wildcard:
+            entry = entry[2:]
+        if not entry:
+            continue
+        domain = _ascii_host(entry)
+        if domain is None:
+            continue
+        if wildcard and host.endswith(f".{domain}"):
+            return True
+        if not wildcard and host == domain:
+            return True
+    return False
+
+
+MAX_COMBINING_MARKS = 4
+# zero width joiner and non-joiner, used in emoji sequences and some scripts (e.g. persian)
+_JOINER_CHARS = {"\u200c", "\u200d"}
+# joiners and text/emoji variation selectors
+_DANGLING_SEQUENCE_CHARS = _JOINER_CHARS | {"\ufe0e", "\ufe0f"}
+
+
+def _is_regional_indicator(c: str) -> bool:
+    return "\U0001f1e6" <= c <= "\U0001f1ff"
+
+
+def _is_skin_tone_modifier(c: str) -> bool:
+    return "\U0001f3fb" <= c <= "\U0001f3ff"
+
+
+def _is_combining(c: str) -> bool:
+    return unicodedata.category(c) in ("Mn", "Me") or c in _DANGLING_SEQUENCE_CHARS
+
+
+def _trim_dangling_sequence(text: str) -> str:
+    """remove what is left of a character sequence that was cut at the end of text"""
+    while True:
+        trimmed = text
+        while trimmed and (_is_combining(trimmed[-1]) or _is_skin_tone_modifier(trimmed[-1])):
+            trimmed = trimmed[:-1]
+        # flags are pairs of regional indicators, an odd trailing run means the last one lost its pair
+        regional_indicators = 0
+        while regional_indicators < len(trimmed) and _is_regional_indicator(trimmed[-1 - regional_indicators]):
+            regional_indicators += 1
+        if regional_indicators % 2 == 1:
+            trimmed = trimmed[:-1]
+        if trimmed == text:
+            return trimmed
+        text = trimmed
+
+
+def _clean_client_name(name: str | None) -> str | None:
+    if not isinstance(name, str):
+        return None
+    name = unicodedata.normalize("NFC", name)
+    # remove control, format (e.g. bidi overrides) except joiners, surrogate, private use and unassigned characters
+    # and cap runs of combining marks and joiners (zalgo text)
+    chars: list[str] = []
+    marks = 0
+    for c in name:
+        if unicodedata.category(c)[0] == "C" and c not in _JOINER_CHARS:
+            continue
+        if _is_combining(c):
+            marks += 1
+            if marks > MAX_COMBINING_MARKS:
+                continue
+        else:
+            marks = 0
+        chars.append(c)
+    cleaned = "".join(chars).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_CLIENT_NAME_LENGTH:
+        # do not leave half a character sequence at the end
+        cleaned = _trim_dangling_sequence(cleaned[:MAX_CLIENT_NAME_LENGTH])
+        cleaned = f"{cleaned.rstrip()}…"
+    return cleaned
+
+
+def _client_display_summary(
+    transaction_state: TransactionState, logo_allowed_domains: Sequence[str] = ()
+) -> ClientDisplaySummary | None:
+    """the client display data from the grant request, sanitized for the consent screen"""
+    client = transaction_state.grant_request.client
+    if not isinstance(client, Client) or client.display is None:
+        return None
+    display = client.display
+
+    name = _clean_client_name(display.name)
+
+    uri = _safe_https_uri(display.uri)
+    if display.uri is not None and uri is None:
+        logger.debug(f"dropped unsafe client display uri for transaction {transaction_state.transaction_id}")
+    uri_host = _uri_host(uri) if uri is not None else None
+
+    logo_uri = _safe_https_uri(display.logo_uri)
+    if display.logo_uri is not None and logo_uri is None:
+        logger.debug(f"dropped unsafe client display logo_uri for transaction {transaction_state.transaction_id}")
+    if logo_uri is not None:
+        logo_host = urlsplit(logo_uri).hostname
+        if logo_host is None or not _logo_domain_allowed(logo_host, logo_allowed_domains):
+            logger.debug(
+                f"dropped client display logo_uri with host {logo_host} not in client_logo_allowed_domains for "
+                f"transaction {transaction_state.transaction_id}"
+            )
+            logo_uri = None
+
+    if name is None and uri is None and logo_uri is None:
+        return None
+    return ClientDisplaySummary(name=name, uri=uri, uri_host=uri_host, logo_uri=logo_uri)
 
 
 @interaction_router.get("/code")

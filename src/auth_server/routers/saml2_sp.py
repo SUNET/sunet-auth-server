@@ -4,7 +4,6 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from functools import wraps
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
@@ -13,7 +12,6 @@ from pygamlastan.compat.saml2.metadata import entity_descriptor
 from pygamlastan.compat.saml2.response import StatusError
 from pymongo.errors import AutoReconnect
 from starlette.responses import RedirectResponse
-from starlette.templating import Jinja2Templates
 
 from auth_server.config import load_config
 from auth_server.context import ContextRequest, ContextRequestRoute
@@ -61,7 +59,6 @@ def map_mongo_unavailable[**P, R](func: Callable[P, Awaitable[R]]) -> Callable[P
 
 
 saml2_router = APIRouter(route_class=ContextRequestRoute, prefix="/saml2")
-templates = Jinja2Templates(directory=str(Path(__file__).with_name("templates")))
 
 
 @saml2_router.get(

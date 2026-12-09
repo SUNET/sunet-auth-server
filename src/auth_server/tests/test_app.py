@@ -41,6 +41,7 @@ from auth_server.models.gnap import (
     AccessTokenResponse,
     Client,
     ContinueRequest,
+    Display,
     FinishInteraction,
     FinishInteractionMethod,
     GrantRequest,
@@ -61,6 +62,14 @@ from auth_server.models.jose import (
     SymmetricJWK,
 )
 from auth_server.models.status import Status
+from auth_server.routers.interaction import (
+    MAX_CLIENT_NAME_LENGTH,
+    MAX_CLIENT_URI_LENGTH,
+    MAX_COMBINING_MARKS,
+    _client_display_summary,
+    _logo_domain_allowed,
+    _safe_https_uri,
+)
 from auth_server.saml2 import AuthnInfo, NameID, SAMLAttributes, SessionInfo, clear_saml2_sp
 from auth_server.testing import MongoTemporaryInstance
 from auth_server.tests.utils import create_cert, create_tls_fed_metadata, tls_fed_metadata_to_jws
@@ -1539,6 +1548,172 @@ class TestAuthServer(TestCase):
 
         # authentication alone must not approve the transaction
         assert self._get_transaction_state_by_id(transaction_id).flow_state is FlowState.PENDING
+
+    def _consent_page_for(
+        self: Self,
+        client: dict[str, Any],
+        config: dict[str, Any] | None = None,
+        access: list[str] | None = None,
+    ) -> str:
+        """run a redirect interaction for the client up to the consent screen and return the page"""
+        self.config["auth_flows"] = json.dumps(["TestFlow"])
+        self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")
+        self.config["saml2_discovery_service_url"] = "https://disco.example.com/ds/"
+        if config is not None:
+            self.config.update(config)
+        self._update_app_config(config=self.config)
+
+        grant_request = {
+            "access_token": {"flags": ["bearer"], "access": access if access is not None else ["some_access"]},
+            "client": client,
+            "interact": {"start": ["redirect"]},
+        }
+        response = self.client.post("/transaction", json=grant_request)
+        assert response.status_code == 200
+        interaction_response = response.json()["interact"]
+        transaction_id = interaction_response["redirect"].split("http://testserver/interaction/redirect/")[1]
+
+        response = self.client.get(interaction_response["redirect"], follow_redirects=False)
+        assert response.status_code == 303
+        self._fake_saml_authentication(transaction_id=transaction_id)
+
+        response = self.client.get(interaction_response["redirect"], follow_redirects=False)
+        assert response.status_code == 200
+        assert "<h1>Approve access</h1>" in response.text
+        return response.text
+
+    def test_consent_shows_client_display(self: Self) -> None:
+        page = self._consent_page_for(
+            client={
+                "key": {"proof": "test"},
+                "display": {
+                    "name": "Example App",
+                    "uri": "https://app.example.com/about",
+                    "logo_uri": "https://static.sunet.se/logo.png",
+                },
+            }
+        )
+        assert '<p class="client-name">Example App</p>' in page
+        assert 'href="https://app.example.com/about"' in page
+        assert ">app.example.com</a>" in page
+        assert 'src="https://static.sunet.se/logo.png"' in page
+        assert 'referrerpolicy="no-referrer"' in page
+        assert "have not been verified" in page
+
+    def test_consent_lead_does_not_use_client_name(self: Self) -> None:
+        page = self._consent_page_for(client={"key": {"proof": "test"}, "display": {"name": "Example App"}})
+        assert '<p class="lead">An application is requesting access to your identity.</p>' in page
+        assert "Example App is requesting" not in page
+        assert page.count("Example App") == 1
+
+    def test_consent_without_client_display(self: Self) -> None:
+        page = self._consent_page_for(client={"key": {"proof": "test"}})
+        assert "client-name" not in page
+        assert "client-logo" not in page
+        assert "An application is requesting access to your identity." in page
+
+    def test_consent_escapes_client_display_name(self: Self) -> None:
+        page = self._consent_page_for(
+            client={"key": {"proof": "test"}, "display": {"name": "<script>alert(1)</script>"}}
+        )
+        assert "<script>alert(1)</script>" not in page
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+
+    def test_consent_escapes_requested_access(self: Self) -> None:
+        page = self._consent_page_for(client={"key": {"proof": "test"}}, access=["<img src=x onerror=alert(1)>"])
+        assert "<img src=x onerror=alert(1)>" not in page
+        assert "&lt;img src=x onerror=alert(1)&gt;" in page
+
+    def test_consent_client_uri_punycode(self: Self) -> None:
+        # the first letter is a cyrillic \u0435
+        page = self._consent_page_for(
+            client={"key": {"proof": "test"}, "display": {"name": "Example App", "uri": "https://\u0435duid.se/about"}}
+        )
+        expected_host = "\u0435duid.se".encode("idna").decode("ascii")
+        assert expected_host.startswith("xn--")
+        assert f'href="https://{expected_host}/about"' in page
+        assert f">{expected_host}</a>" in page
+        assert "\u0435duid.se" not in page
+
+    def test_consent_client_uri_port_shown(self: Self) -> None:
+        page = self._consent_page_for(
+            client={
+                "key": {"proof": "test"},
+                "display": {"name": "Example App", "uri": "https://app.example.com:8443/"},
+            }
+        )
+        assert 'href="https://app.example.com:8443/"' in page
+        assert ">app.example.com:8443</a>" in page
+
+    def test_consent_drops_unsafe_client_uris(self: Self) -> None:
+        unsafe_uris = [
+            "javascript:alert(1)",
+            "JaVaScRiPt:alert(1)",
+            "data:text/html,x",
+            "http://app.example.com",
+            "https://trusted.example@evil.example/",
+            "//evil.example",
+            "https://",
+            "java\tscript:alert(1)",
+            "https:\\\\evil.example/",
+            "https://app.example.com\\@evil.example/",
+            "https://app.example.com:99999/",
+        ]
+        for unsafe_uri in unsafe_uris:
+            with self.subTest(uri=unsafe_uri):
+                page = self._consent_page_for(
+                    client={
+                        "key": {"proof": "test"},
+                        "display": {"name": "Example App", "uri": unsafe_uri, "logo_uri": unsafe_uri},
+                    },
+                    config={"client_logo_allowed_domains": json.dumps(["*.example.com", "evil.example"])},
+                )
+                assert '<p class="client-name">Example App</p>' in page
+                assert "client-uri" not in page
+                assert "client-logo" not in page
+                assert "evil.example" not in page
+                assert "app.example.com" not in page
+                assert "script:" not in page.lower()
+                assert "data:text" not in page
+                self.transaction_states.drop()
+
+    def test_consent_client_logo_allowlist(self: Self) -> None:
+        client = {
+            "key": {"proof": "test"},
+            "display": {"name": "Example App", "logo_uri": "https://app.example.com/logo.png"},
+        }
+        # not allowed by the default allowlist
+        page = self._consent_page_for(client=client)
+        assert '<p class="client-name">Example App</p>' in page
+        assert "client-logo" not in page
+        assert "https://app.example.com/logo.png" not in page
+        self.transaction_states.drop()
+
+        page = self._consent_page_for(
+            client=client, config={"client_logo_allowed_domains": json.dumps(["*.sunet.se", "app.example.com"])}
+        )
+        assert 'src="https://app.example.com/logo.png"' in page
+        self.transaction_states.drop()
+
+        # the default allowlist allows sunet.se itself
+        self.config.pop("client_logo_allowed_domains")
+        page = self._consent_page_for(
+            client={
+                "key": {"proof": "test"},
+                "display": {"name": "Example App", "logo_uri": "https://sunet.se/logo.png"},
+            },
+        )
+        assert 'src="https://sunet.se/logo.png"' in page
+        self.transaction_states.drop()
+
+        # an empty allowlist disables logos
+        sunet_client = {
+            "key": {"proof": "test"},
+            "display": {"name": "Example App", "logo_uri": "https://static.sunet.se/logo.png"},
+        }
+        page = self._consent_page_for(client=sunet_client, config={"client_logo_allowed_domains": "[]"})
+        assert '<p class="client-name">Example App</p>' in page
+        assert "client-logo" not in page
 
     def test_interaction_consent_approve(self: Self) -> None:
         self.config["auth_flows"] = json.dumps(["TestFlow"])
@@ -3450,3 +3625,202 @@ class TestJOSEPreparer(IsolatedAsyncioTestCase):
         assert message.get("more_body") is False
         assert message["body"] == json.dumps({"hello": "world"}).encode("utf-8")
         assert messages == []  # trailing message was drained
+
+
+class TestClientDisplaySummary(TestCase):
+    @staticmethod
+    def _state(client: str | Client) -> TestState:
+        return TestState(
+            grant_request=GrantRequest(access_token=AccessTokenRequest(), client=client), flow_name="TestFlow"
+        )
+
+    @staticmethod
+    def _client(display: Display | None) -> Client:
+        return Client(key=Key(proof=Proof(method=ProofMethod.TEST)), display=display)
+
+    def test_safe_https_uri(self: Self) -> None:
+        for uri, expected in [
+            ("https://app.example.com/path?q=1#f", "https://app.example.com/path?q=1#f"),
+            ("HTTPS://App.Example.COM/Path", "https://app.example.com/Path"),
+            ("https://app.example.com:8443/", "https://app.example.com:8443/"),
+            ("https://\u0435duid.se/", f"https://{'\u0435duid.se'.encode('idna').decode('ascii')}/"),
+            ("https://[::1]:8443/", "https://[::1]:8443/"),
+        ]:
+            with self.subTest(uri=uri):
+                assert _safe_https_uri(uri) == expected
+        for unsafe_uri in [
+            None,
+            "",
+            "http://app.example.com",
+            "javascript:alert(1)",
+            "https://",
+            "https://user:pass@app.example.com",
+            "https://user@app.example.com",
+            "//app.example.com",
+            "https://app.example.com/ path",
+            "https://app.example.com/\x00",
+            "https://app.example.com\\@evil.example/",
+            "https:\\\\evil.example",
+            "https://evil%2ecom/",
+            "https://app.example.com%2f@evil.example/",
+            "https://fa\u00df.example/",
+            "https://FA\u00df.example/",
+            "https://\u03c2.example/",
+            "https://a\u200db.example/",
+            "https://a\u200cb.example/",
+            "https://app.example.com/\\path",
+            # nameprep maps fullwidth characters to ASCII uri delimiters
+            "https://attacker.example\uff3c.sunet.se/logo.png",
+            "https://attacker.example\uff05.sunet.se/logo.png",
+            "https://attacker.example\uff05252e.sunet.se/",
+            "https://app.example.com:99999/",
+            "https://app.example.com:port/",
+            "https://[invalid",
+            f"https://{'a' * 64}.example.com/",
+            f"https://app.example.com/{'a' * MAX_CLIENT_URI_LENGTH}",
+        ]:
+            with self.subTest(uri=unsafe_uri):
+                assert _safe_https_uri(unsafe_uri) is None
+
+    def test_logo_domain_allowed(self: Self) -> None:
+        wildcard = ["*.sunet.se"]
+        assert _logo_domain_allowed("cdn.sunet.se", wildcard) is True
+        assert _logo_domain_allowed("a.b.sunet.se", wildcard) is True
+        assert _logo_domain_allowed("sunet.se", wildcard) is False
+        assert _logo_domain_allowed("evilsunet.se", wildcard) is False
+        assert _logo_domain_allowed("sunet.se.evil.com", wildcard) is False
+        default = ["sunet.se", "*.sunet.se"]
+        assert _logo_domain_allowed("sunet.se", default) is True
+        assert _logo_domain_allowed("cdn.sunet.se", default) is True
+        assert _logo_domain_allowed("evilsunet.se", default) is False
+        assert _logo_domain_allowed("sunet.se.evil.com", default) is False
+        exact = ["app.example.com"]
+        assert _logo_domain_allowed("app.example.com", exact) is True
+        assert _logo_domain_allowed("cdn.app.example.com", exact) is False
+        assert _logo_domain_allowed("example.com", exact) is False
+        assert _logo_domain_allowed("cdn.sunet.se", []) is False
+        # hosts that are not plain DNS names after IDNA encoding never match
+        assert _logo_domain_allowed("attacker.example\uff3c.sunet.se", default) is False
+        assert _logo_domain_allowed("attacker.example\\.sunet.se", default) is False
+        assert _logo_domain_allowed("attacker.example%.sunet.se", default) is False
+        # config entries are normalized
+        assert _logo_domain_allowed("cdn.sunet.se", ["*.SUNET.se"]) is True
+        idn_host = "\u0435duid.se".encode("idna").decode("ascii")
+        assert _logo_domain_allowed(idn_host, ["\u0435duid.se"]) is True
+
+    def test_logo_allowlist_in_summary(self: Self) -> None:
+        client = self._client(Display(logo_uri="https://CDN.Sunet.SE:8443/logo.png"))
+        summary = _client_display_summary(self._state(client=client), logo_allowed_domains=["*.sunet.se"])
+        assert summary is not None
+        assert summary.logo_uri == "https://cdn.sunet.se:8443/logo.png"
+        assert _client_display_summary(self._state(client=client), logo_allowed_domains=[]) is None
+        assert _client_display_summary(self._state(client=client), logo_allowed_domains=["sunet.se"]) is None
+
+    def test_string_client(self: Self) -> None:
+        assert _client_display_summary(self._state(client="some_client_reference")) is None
+
+    def test_no_display(self: Self) -> None:
+        assert _client_display_summary(self._state(client=self._client(None))) is None
+
+    def test_all_none_display(self: Self) -> None:
+        assert _client_display_summary(self._state(client=self._client(Display()))) is None
+
+    def test_only_unsafe_values(self: Self) -> None:
+        client = self._client(
+            Display(name="\u202e\u0000 ", uri="javascript:alert(1)", logo_uri="http://app.example.com/l.png")
+        )
+        assert _client_display_summary(self._state(client=client), logo_allowed_domains=["*.example.com"]) is None
+
+    def test_name_truncated(self: Self) -> None:
+        summary = _client_display_summary(self._state(client=self._client(Display(name="a" * 150))))
+        assert summary is not None
+        assert summary.name == "a" * MAX_CLIENT_NAME_LENGTH + "\u2026"
+
+    def test_name_truncation_does_not_split_sequences(self: Self) -> None:
+        # x has no precomposed form with these marks, the cut lands between the two marks
+        name = "a" * (MAX_CLIENT_NAME_LENGTH - 2) + "x\u0301\u0302" + "b" * 10
+        summary = _client_display_summary(self._state(client=self._client(Display(name=name))))
+        assert summary is not None
+        assert summary.name == "a" * (MAX_CLIENT_NAME_LENGTH - 2) + "x\u2026"
+
+    def test_name_control_characters_stripped(self: Self) -> None:
+        client = self._client(Display(name="  Example\u202eppA\u0000\u200b\n App  "))
+        summary = _client_display_summary(self._state(client=client))
+        assert summary is not None
+        assert summary.name == "ExampleppA App"
+
+    def test_name_nfc_normalized(self: Self) -> None:
+        summary = _client_display_summary(self._state(client=self._client(Display(name="Cafe\u0301"))))
+        assert summary is not None
+        assert summary.name == "Caf\u00e9"
+
+    def test_zalgo_name_capped(self: Self) -> None:
+        zalgo = "Z" + "\u0336\u0337\u0338\u0339\u033a" * 4 + "algo"
+        summary = _client_display_summary(self._state(client=self._client(Display(name=zalgo))))
+        assert summary is not None
+        # NFC reorders the marks, only their number is stable
+        assert summary.name is not None
+        assert summary.name.startswith("Z")
+        assert summary.name.endswith("algo")
+        assert len(summary.name) == len("Z") + MAX_COMBINING_MARKS + len("algo")
+
+    def test_combining_mark_cap(self: Self) -> None:
+        name = "x\u0301\u0302\u0303\u0304\u0305y"
+        summary = _client_display_summary(self._state(client=self._client(Display(name=name))))
+        assert summary is not None
+        assert summary.name == "x\u0301\u0302\u0303\u0304y"
+
+    def test_name_keeps_zwnj(self: Self) -> None:
+        # persian, the zero width non-joiner is part of the spelling
+        name = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
+        summary = _client_display_summary(self._state(client=self._client(Display(name=name))))
+        assert summary is not None
+        assert summary.name == name
+
+    def test_name_keeps_zwj_emoji(self: Self) -> None:
+        family = "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"
+        summary = _client_display_summary(self._state(client=self._client(Display(name=f"App {family}"))))
+        assert summary is not None
+        assert summary.name == f"App {family}"
+
+    def test_name_bidi_controls_stripped(self: Self) -> None:
+        name = "\u202aA\u202bp\u202cp\u202d \u202eX\u2066Y\u2067Z\u2068W\u2069"
+        summary = _client_display_summary(self._state(client=self._client(Display(name=name))))
+        assert summary is not None
+        assert summary.name == "App XYZW"
+
+    def test_name_truncation_does_not_split_flag(self: Self) -> None:
+        # the swedish flag is two regional indicators, the cut lands between them
+        name = "a" * (MAX_CLIENT_NAME_LENGTH - 1) + "\U0001f1f8\U0001f1ea" + "b"
+        summary = _client_display_summary(self._state(client=self._client(Display(name=name))))
+        assert summary is not None
+        assert summary.name == "a" * (MAX_CLIENT_NAME_LENGTH - 1) + "\u2026"
+
+        # complete flags before the cut are kept
+        name = "a" * (MAX_CLIENT_NAME_LENGTH - 4) + "\U0001f1f8\U0001f1ea" * 2 + "b"
+        summary = _client_display_summary(self._state(client=self._client(Display(name=name))))
+        assert summary is not None
+        assert summary.name == "a" * (MAX_CLIENT_NAME_LENGTH - 4) + "\U0001f1f8\U0001f1ea" * 2 + "\u2026"
+
+        name = "a" * (MAX_CLIENT_NAME_LENGTH - 3) + "\U0001f1f8\U0001f1ea" * 2 + "b"
+        summary = _client_display_summary(self._state(client=self._client(Display(name=name))))
+        assert summary is not None
+        assert summary.name == "a" * (MAX_CLIENT_NAME_LENGTH - 3) + "\U0001f1f8\U0001f1ea" + "\u2026"
+
+    def test_uri_host_and_logo(self: Self) -> None:
+        client = self._client(
+            Display(uri="https://App.Example.com:8443/about", logo_uri="https://cdn.sunet.se/logo.png")
+        )
+        summary = _client_display_summary(self._state(client=client), logo_allowed_domains=["*.sunet.se"])
+        assert summary is not None
+        assert summary.name is None
+        assert summary.uri == "https://app.example.com:8443/about"
+        assert summary.uri_host == "app.example.com:8443"
+        assert summary.logo_uri == "https://cdn.sunet.se/logo.png"
+
+    def test_over_long_uri_dropped(self: Self) -> None:
+        client = self._client(Display(name="Example App", uri=f"https://app.example.com/{'a' * MAX_CLIENT_URI_LENGTH}"))
+        summary = _client_display_summary(self._state(client=client))
+        assert summary is not None
+        assert summary.uri is None
+        assert summary.uri_host is None
