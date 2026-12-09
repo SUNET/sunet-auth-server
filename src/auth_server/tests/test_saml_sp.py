@@ -475,8 +475,9 @@ class TestSAMLSP(TestCase):
             response = self._post_saml_response(
                 self._generate_auth_response(request_id, self.saml_response_tpl_success)
             )
-        assert response.status_code == 400
-        assert response.json()["detail"] == "transaction is not waiting for authentication"
+        # an expired transaction is not found, the same as a removed one
+        assert response.status_code == 404
+        assert response.json()["detail"] == "transaction not found"
         transaction_state = self._get_transaction_state_by_id(transaction_id)
         assert transaction_state.saml_session_info is None
         # not given a new lifetime
@@ -577,6 +578,30 @@ class TestSAMLSP(TestCase):
             )
             is True
         )
+
+    def test_idp_discovery_response_expired_transaction(self: Self) -> None:
+        transaction_id = self.test_transaction_state.transaction_id
+        authn_url = saml2_router.url_path_for("authenticate", transaction_id=transaction_id)
+        response = self.client.get(authn_url, follow_redirects=False)
+        assert response.status_code == 303
+        return_qs = parse_qs(urlparse(parse_qs(urlparse(response.headers["location"]).query)["return"][0]).query)
+        discovery_response_url = (
+            f"{saml2_router.url_path_for('discovery_service_response')}"
+            f"?target={return_qs['target'][0]}&entityID={self.test_idp}"
+        )
+        # expired, but not yet removed by the TTL monitor: the clock of the transaction store is moved past the expiry
+        expired_at = self._get_transaction_state_by_id(transaction_id).expires_at.replace(tzinfo=UTC)
+        with (
+            patch("auth_server.db.transaction_state.utc_now", return_value=expired_at + timedelta(seconds=1)),
+            patch("auth_server.routers.saml2_sp.prefetch_idp_metadata", new_callable=AsyncMock) as prefetch,
+            patch("auth_server.routers.saml2_sp.get_authn_request", new_callable=AsyncMock) as get_authn_request,
+        ):
+            response = self.client.get(discovery_response_url, follow_redirects=False)
+        assert response.status_code == 404
+        assert response.json()["detail"] == "transaction not found"
+        # no metadata is fetched for the IdP of an expired transaction
+        prefetch.assert_not_called()
+        get_authn_request.assert_not_called()
 
     def test_get_metadata(self: Self) -> None:
         response = self.client.get(saml2_router.url_path_for("metadata"))

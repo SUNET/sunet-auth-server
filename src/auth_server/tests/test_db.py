@@ -419,6 +419,36 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
         assert stored is not None
         assert stored.expires_at == expires_at_before
 
+    async def test_start_interaction_expired_transaction(self: Self) -> None:
+        state = _test_state()
+        state.flow_state = FlowState.PENDING
+        state.user_code = "abcd1234"
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
+        # expired between the read and start_interaction, not yet removed by the TTL monitor
+        await self._expire(state.transaction_id)
+        before = await self._get_doc(state.transaction_id)
+
+        assert not await self.transaction_state_db.start_interaction(
+            transaction_id=state.transaction_id, interaction_session_id="session", interaction_csrf_token="csrf"
+        )
+
+        assert await self._get_doc(state.transaction_id) == before
+        assert before["user_code"] == "abcd1234"
+
+    async def test_start_interaction_not_pending_transaction(self: Self) -> None:
+        for flow_state in (FlowState.PROCESSING, FlowState.APPROVED, FlowState.DENIED, FlowState.FINALIZED):
+            state = _test_state()
+            state.flow_state = flow_state
+            state.user_code = f"code{flow_state.value}"
+            await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
+            before = await self._get_doc(state.transaction_id)
+
+            assert not await self.transaction_state_db.start_interaction(
+                transaction_id=state.transaction_id, interaction_session_id="session", interaction_csrf_token="csrf"
+            )
+
+            assert await self._get_doc(state.transaction_id) == before
+
     async def test_start_interaction_makes_the_user_code_single_use(self: Self) -> None:
         state = _test_state()
         state.flow_state = FlowState.PENDING
@@ -476,7 +506,8 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
         return state
 
     async def _get_doc(self: Self, transaction_id: str) -> Mapping[str, Any]:
-        doc = await self.transaction_state_db.get_document_by_transaction_id(transaction_id)
+        """the stored document, also when it has expired (the lookups of the store do not return it then)"""
+        doc = await self.transaction_state_db._coll.find_one({"transaction_id": transaction_id})
         assert doc is not None
         return doc
 
@@ -807,6 +838,61 @@ class TestTransactionStateDB(IsolatedAsyncioTestCase):
             assert doc == before
             assert doc["expires_at"] == expired_at
 
+    async def _insert_referenced_state(self: Self) -> TestState:
+        state = _test_state()
+        state.flow_state = FlowState.PENDING
+        state.user_code = "abcd1234"
+        state.interaction_reference = "interaction-ref"
+        state.continue_reference = "continue-ref"
+        state.continue_access_token = "token-1"
+        state.token_reference = "token-ref"
+        await self.transaction_state_db.insert_state(state=state, expires_in=timedelta(minutes=10))
+        return state
+
+    async def _lookups(self: Self, state: TestState) -> dict[str, Any]:
+        db = self.transaction_state_db
+        return {
+            "transaction_id": await db.get_document_by_transaction_id(state.transaction_id),
+            "state_by_transaction_id": await db.get_state_by_transaction_id(state.transaction_id),
+            "interaction_reference": await db.get_document_by_interaction_reference("interaction-ref"),
+            "continue_reference": await db.get_document_by_continue_reference("continue-ref"),
+            "token_reference": await db.get_document_by_token_reference("token-ref"),
+            "continue_access_token": await db.get_document_by_continue_access_token("token-1"),
+            "user_code": await db.get_state_by_user_code("abcd1234"),
+        }
+
+    async def test_lookups_find_transaction_that_has_not_expired(self: Self) -> None:
+        state = await self._insert_referenced_state()
+        for name, found in (await self._lookups(state)).items():
+            assert found is not None, name
+
+    async def test_lookups_do_not_return_expired_transaction(self: Self) -> None:
+        """Expired transactions that the TTL monitor has not removed yet are answered as not found"""
+        state = await self._insert_referenced_state()
+        await self._expire(state.transaction_id)
+        for name, found in (await self._lookups(state)).items():
+            assert found is None, name
+        # still stored, left for the TTL monitor
+        assert (await self._get_doc(state.transaction_id))["transaction_id"] == state.transaction_id
+
+    async def test_lookup_ignores_expired_duplicate(self: Self) -> None:
+        # only transactions that have not expired count when checking for more than one match
+        expired = _test_state()
+        expired.continue_reference = "dup"
+        await self.transaction_state_db.insert_state(state=expired, expires_in=timedelta(minutes=1))
+        current = _test_state()
+        current.continue_reference = "dup"
+        await self.transaction_state_db.insert_state(state=current, expires_in=timedelta(minutes=10))
+        with pytest.raises(MultipleDocumentsReturned) as exc_info:
+            await self.transaction_state_db.get_document_by_continue_reference("dup")
+        # the value can be a live credential, only the attribute is named
+        assert "dup" not in str(exc_info.value)
+        assert "continue_reference" in str(exc_info.value)
+        await self._expire(expired.transaction_id)
+        doc = await self.transaction_state_db.get_document_by_continue_reference("dup")
+        assert doc is not None
+        assert doc["transaction_id"] == current.transaction_id
+
 
 class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
     async def asyncSetUp(self: Self) -> None:
@@ -1009,8 +1095,18 @@ class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
         # the migration filters on $type string, like the partial filter of the user code index
         await self._drop_unique_indexes()
         coll = self.transaction_state_db._coll
-        await coll.insert_one({"transaction_id": "string-code", "flow_state": "finalized", "user_code": "old-code"})
-        await coll.insert_one({"transaction_id": "null-code", "flow_state": "finalized", "user_code": None})
+        expires_at = utc_now() + timedelta(minutes=10)
+        await coll.insert_one(
+            {
+                "transaction_id": "string-code",
+                "flow_state": "finalized",
+                "user_code": "old-code",
+                "expires_at": expires_at,
+            }
+        )
+        await coll.insert_one(
+            {"transaction_id": "null-code", "flow_state": "finalized", "user_code": None, "expires_at": expires_at}
+        )
 
         with self.assertLogs("auth_server.db.transaction_state", level="WARNING") as logs:
             await TransactionStateDB.init(db_client=self.db_client)
@@ -1028,11 +1124,12 @@ class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
         state = get_index_state(self.transaction_state_db, INDEXES)
         # an old instance drops the unique index (unknown to it) and writes documents without it
         await self.transaction_state_db._coll.drop_index("unique-user-code-v2")
+        expires_at = utc_now() + timedelta(minutes=10)
         await self.transaction_state_db._coll.insert_many(
             [
-                {"transaction_id": "old", "flow_state": "finalized", "user_code": "old-code"},
-                {"transaction_id": "dup-1", "flow_state": "pending", "user_code": "dup-code"},
-                {"transaction_id": "dup-2", "flow_state": "pending", "user_code": "dup-code"},
+                {"transaction_id": "old", "flow_state": "finalized", "user_code": "old-code", "expires_at": expires_at},
+                {"transaction_id": "dup-1", "flow_state": "pending", "user_code": "dup-code", "expires_at": expires_at},
+                {"transaction_id": "dup-2", "flow_state": "pending", "user_code": "dup-code", "expires_at": expires_at},
             ]
         )
         with _frozen_time(state.next_setup_at + 1):
@@ -1080,10 +1177,16 @@ class TestTransactionStateDBUniqueReferences(IsolatedAsyncioTestCase):
     async def test_code_shared_by_started_and_pending_transaction_is_removed_from_both(self: Self) -> None:
         state = get_index_state(self.transaction_state_db, INDEXES)
         await self.transaction_state_db._coll.drop_index("unique-user-code-v2")
+        expires_at = utc_now() + timedelta(minutes=10)
         await self.transaction_state_db._coll.insert_many(
             [
-                {"transaction_id": "started", "flow_state": "finalized", "user_code": "shared"},
-                {"transaction_id": "pending", "flow_state": "pending", "user_code": "shared"},
+                {
+                    "transaction_id": "started",
+                    "flow_state": "finalized",
+                    "user_code": "shared",
+                    "expires_at": expires_at,
+                },
+                {"transaction_id": "pending", "flow_state": "pending", "user_code": "shared", "expires_at": expires_at},
             ]
         )
         with _frozen_time(state.next_setup_at + 1):

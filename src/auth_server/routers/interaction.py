@@ -449,6 +449,13 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
         # the unique index should make this impossible, do not guess which transaction the user meant
         logger.error("user code matches more than one transaction")
         transaction_state = None
+    if transaction_state is not None and (
+        transaction_state.flow_state is not FlowState.PENDING or transaction_state.interaction_session_id is not None
+    ):
+        # the user code is single use and only opens a transaction waiting for its interaction to be started. It is
+        # answered as an unknown code, so that the state of the transaction is not revealed.
+        logger.error(f"user code of transaction {transaction_state.transaction_id} is no longer usable")
+        transaction_state = None
     if transaction_state is None:
         raise HTTPException(status_code=404, detail="transaction not found")
 

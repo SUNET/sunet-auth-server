@@ -199,6 +199,14 @@ class BaseDB:
         async for doc in self._get_documents_by_filter(spec={}):
             yield doc
 
+    def _lookup_filter(self: Self, spec: dict[str, Any]) -> dict[str, Any]:
+        """
+        Hook for subclasses to restrict what _get_document_by_attr can find, e.g. to skip expired documents.
+
+        Returns the filter to use for a lookup by the given spec, the spec itself by default.
+        """
+        return spec
+
     async def _get_document_by_attr(self: Self, attr: str, value: str) -> Mapping | None:
         """
         Return the document in the MongoDB matching field=value
@@ -210,12 +218,12 @@ class BaseDB:
         if value is None:
             raise DBError(f"Missing value to filter docs by {attr}")
 
-        docs = await self._coll.find({attr: value}).to_list(length=2)  # Try to get two docs for multiple check
+        docs = await self._coll.find(self._lookup_filter({attr: value})).to_list(length=2)  # two docs for multi check
         doc_count = len(docs)
         if doc_count == 0:
             return None
         elif doc_count > 1:
-            raise MultipleDocumentsReturned(f"Multiple matching documents for {attr}={repr(value)}")
+            raise MultipleDocumentsReturned(f"Multiple matching documents for {attr}")
         return docs[0]
 
     async def _get_documents_by_attr(self: Self, attr: str, value: str) -> AsyncGenerator[Mapping]:

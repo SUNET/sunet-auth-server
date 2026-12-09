@@ -11,7 +11,13 @@ from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
 
-from auth_server.db.client import BaseDB, IndexSetupError, ensure_indexes, get_motor_client, required_index_names
+from auth_server.db.client import (
+    BaseDB,
+    IndexSetupError,
+    ensure_indexes,
+    get_motor_client,
+    required_index_names,
+)
 from auth_server.mdq import MDQData
 from auth_server.models.gnap import Access, GrantRequest, GrantResponse, Key, SubjectRequest
 from auth_server.saml2 import SessionInfo
@@ -25,10 +31,10 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound="TransactionState")
 
-# Indexes marked "required" are the ones the store can not run without: expired transactions are only discarded by
-# the TTL index (reads do not check expires_at) and the unique indexes prevent colliding references. The
-# token-reference, continue-reference and continue-access-token indexes are for performance only, so a failure to set
-# them up is logged and retried but does not stop the store from being used.
+# Indexes marked "required" are the ones the store can not run without: expired transactions are only removed by
+# the TTL index (reads and writes skip them, but they would stay stored) and the unique indexes prevent colliding
+# references. The token-reference, continue-reference and continue-access-token indexes are for performance only, so
+# a failure to set them up is logged and retried but does not stop the store from being used.
 # setup_indexes compares index names only, so a changed definition needs a new name. The unique reference indexes were
 # renamed to -v2 when their partialFilterExpression was fixed (it filtered on a field that does not exist, so nothing
 # was indexed); the old names are dropped as unknown indexes on the first setup.
@@ -270,6 +276,16 @@ class TransactionStateDB(BaseDB):
             f"duplicated values"
         )
 
+    def _lookup_filter(self: Self, spec: dict[str, Any]) -> dict[str, Any]:
+        """
+        Make every lookup of BaseDB._get_document_by_attr skip expired transactions.
+
+        The TTL monitor removes expired transactions late (it runs about once a minute), so reads also filter on
+        expires_at: an expired transaction is answered as not found, the same as one that was removed. Only
+        transactions that have not expired count towards MultipleDocumentsReturned.
+        """
+        return self._not_expired(spec)
+
     async def get_document_by_transaction_id(self: Self, transaction_id: str) -> Mapping[str, Any] | None:
         return await self._get_document_by_attr("transaction_id", transaction_id)
 
@@ -305,7 +321,7 @@ class TransactionStateDB(BaseDB):
 
         The update is conditional on no other browser having started the interaction already, so that concurrent
         requests for the same transaction can not overwrite each other's binding. Returns True if this call started
-        the interaction, False if another one got there first.
+        the interaction, False if another one got there first or the transaction is no longer pending or has expired.
 
         The user code is removed when the interaction is started, so that it is single use: once a browser is bound
         the code is of no use to anyone else, and it does not stay in the user code index for the lifetime of a
@@ -314,7 +330,13 @@ class TransactionStateDB(BaseDB):
         # a missing interaction_session_id also matches None, which is what an untouched transaction looks like
         # as the state is stored with exclude_none
         res = await self._coll.update_one(
-            {"transaction_id": transaction_id, "interaction_session_id": None},
+            self._not_expired(
+                {
+                    "transaction_id": transaction_id,
+                    "flow_state": FlowState.PENDING.value,
+                    "interaction_session_id": None,
+                }
+            ),
             {
                 "$set": {
                     "interaction_session_id": interaction_session_id,
