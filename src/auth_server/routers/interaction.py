@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, BackgroundTasks, Cookie, Form, HTTPException
 from pydantic import BaseModel, ConfigDict
+from pymongo.errors import PyMongoError
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from auth_server.client_ip import client_ip
@@ -475,7 +476,7 @@ async def _reserve_user_code_attempt(ip: str) -> Reservation | None:
         reservation = await attempt_db.reserve(
             ip, max_failures=config.user_code_max_failures_per_ip, window=config.user_code_failure_window
         )
-    except Exception as e:  # the limiter must never break the endpoint, ensure_indexes raises RuntimeError
+    except (PyMongoError, RuntimeError) as e:  # store trouble: ensure_indexes raises RuntimeError. Bugs surface
         _log_attempt_db_error(e)
         return None
     if reservation.retry_after is not None:
@@ -498,7 +499,7 @@ async def _release_user_code_attempt(ip: str, reservation: Reservation | None) -
         attempt_db = await get_user_code_attempt_db()
         if attempt_db is not None:
             await attempt_db.release(ip, reservation)
-    except Exception as e:
+    except (PyMongoError, RuntimeError) as e:
         _log_attempt_db_error(e)
 
 

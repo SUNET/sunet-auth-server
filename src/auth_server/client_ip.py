@@ -11,8 +11,10 @@ logger = logging.getLogger(__name__)
 UNKNOWN_CLIENT = "unknown"
 CHAIN_LOG_INTERVAL = 60.0  # seconds between errors about an X-Forwarded-For header that does not fit the hops
 
+PRIVATE_WARNING_INTERVAL = 3600.0  # seconds between warnings about a private client address
+
 _last_chain_log: float | None = None
-_warned_private = False
+_last_private_warning: float | None = None
 
 
 def _log_chain_mismatch(hops: int) -> None:
@@ -58,11 +60,12 @@ def _parse(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
 
 
 def _warn_if_private(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
-    global _warned_private  # noqa: PLW0603
-    if _warned_private:
-        return
+    global _last_private_warning  # noqa: PLW0603
     if address.is_private or address.is_loopback or address.is_link_local:
-        _warned_private = True
+        now = monotonic()
+        if _last_private_warning is not None and now - _last_private_warning < PRIVATE_WARNING_INTERVAL:
+            return
+        _last_private_warning = now
         logger.warning(
             "client address for user code attempts is a private address, check user_code_client_ip_hops: a wrong "
             "value makes all clients share the address of a proxy"

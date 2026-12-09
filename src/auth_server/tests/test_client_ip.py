@@ -20,7 +20,7 @@ def _request(xff: list[str] | None = None, peer: str | None = "192.0.2.99") -> R
 class TestClientIP(TestCase):
     def setUp(self: Self) -> None:
         # patch.object restores the module state after each test
-        for name, value in (("_last_chain_log", None), ("_warned_private", False)):
+        for name, value in (("_last_chain_log", None), ("_last_private_warning", None)):
             patcher = patch.object(client_ip_module, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -119,6 +119,16 @@ class TestClientIP(TestCase):
             client_ip(_request(["127.0.0.1"]), hops=1)
         assert len(logs.output) == 1
         assert "check user_code_client_ip_hops" in logs.output[0]
+
+    def test_private_address_warning_repeats_hourly(self: Self) -> None:
+        with self.assertLogs("auth_server.client_ip", level="WARNING"):
+            client_ip(_request(["10.0.0.1"]), hops=1)
+        with (
+            patch.object(client_ip_module, "_last_private_warning", monotonic() - 3601),
+            self.assertLogs("auth_server.client_ip", level="WARNING") as logs,
+        ):
+            client_ip(_request(["10.0.0.1"]), hops=1)
+        assert len(logs.output) == 1
 
     def test_public_address_does_not_warn(self: Self) -> None:
         with patch.object(client_ip_module.logger, "warning") as warning:
