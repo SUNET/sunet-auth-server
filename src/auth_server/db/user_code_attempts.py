@@ -1,0 +1,96 @@
+import logging
+import math
+from datetime import datetime, timedelta
+from typing import Any, NamedTuple, Self
+
+from motor.motor_asyncio import AsyncIOMotorClient
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
+
+from auth_server.db.client import BaseDB, ensure_indexes, get_motor_client, required_index_names
+from auth_server.time_utils import utc_now
+
+__author__ = "lundberg"
+
+logger = logging.getLogger(__name__)
+
+# The TTL index only removes old documents, expiry is always checked when reading, as the TTL monitor is late. The
+# index is not required: without it the documents stay, but the limiter works.
+INDEXES: dict[str, dict[str, Any]] = {
+    "auto-discard-expires-at": {"key": [("expires_at", 1)], "expireAfterSeconds": 0},
+}
+
+
+def _ms(dt: datetime) -> datetime:
+    """Truncate to the millisecond precision MongoDB stores"""
+    return dt.replace(microsecond=dt.microsecond // 1000 * 1000)
+
+
+class Reservation(NamedTuple):
+    attempts: int
+    retry_after: timedelta | None  # set if the client is blocked, and then nothing was counted
+
+
+class UserCodeAttemptDB(BaseDB):
+    """User code attempts per client, one document per client with a fixed window. Needs MongoDB 4.2+."""
+
+    def __init__(self: Self, db_client: AsyncIOMotorClient) -> None:
+        super().__init__(db_client=db_client, db_name="auth_server", collection="user_code_attempts")
+
+    @classmethod
+    async def init(cls: type["UserCodeAttemptDB"], db_client: AsyncIOMotorClient) -> "UserCodeAttemptDB":
+        db = cls(db_client=db_client)
+        await ensure_indexes(db, indexes=INDEXES, required=required_index_names(INDEXES))
+        return db
+
+    async def reserve(self: Self, ip: str, max_failures: int, window: timedelta) -> Reservation:
+        """
+        Atomically reserve one attempt for ip, before the code is looked up.
+
+        The attempt is counted when the document is missing, the window has ended (a new window starts) or the count is
+        below max_failures. Otherwise ip is blocked and nothing is counted. A reservation that turns out to be no guess
+        is given back with release().
+        """
+        now = _ms(utc_now())
+        in_window = {"$gt": ["$expires_at", now]}
+        update = [
+            {
+                "$set": {
+                    "count": {"$cond": [in_window, {"$add": ["$count", 1]}, 1]},
+                    "expires_at": {"$cond": [in_window, "$expires_at", _ms(now + window)]},
+                }
+            }
+        ]
+        query = {"_id": ip, "$or": [{"expires_at": {"$lte": now}}, {"count": {"$lt": max_failures}}]}
+        for attempt in range(2):
+            try:
+                doc = await self._coll.find_one_and_update(
+                    query, update, upsert=True, return_document=ReturnDocument.AFTER
+                )
+                return Reservation(attempts=int(doc["count"]), retry_after=None)
+            except DuplicateKeyError:
+                # either the document exists and is blocked, or two concurrent upserts of a new document raced
+                existing = await self._coll.find_one({"_id": ip})
+                if existing is not None and existing["expires_at"] > now and existing["count"] >= max_failures:
+                    return Reservation(attempts=int(existing["count"]), retry_after=existing["expires_at"] - now)
+                if attempt:
+                    raise
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def release(self: Self, ip: str) -> None:
+        """Give back a reservation, if the window is still open"""
+        now = _ms(utc_now())
+        await self._coll.update_one(
+            {"_id": ip, "expires_at": {"$gt": now}, "count": {"$gt": 0}}, {"$inc": {"count": -1}}
+        )
+
+
+def retry_after_seconds(remaining: timedelta) -> int:
+    return max(1, math.ceil(remaining.total_seconds()))
+
+
+async def get_user_code_attempt_db() -> UserCodeAttemptDB | None:
+    mongo_client = await get_motor_client()
+    if mongo_client is not None:
+        return await UserCodeAttemptDB.init(db_client=mongo_client)
+    return None

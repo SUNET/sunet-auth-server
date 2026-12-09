@@ -5,16 +5,19 @@ import re
 import unicodedata
 from collections.abc import Sequence
 from hmac import compare_digest
+from time import monotonic
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, BackgroundTasks, Form, HTTPException
 from pydantic import BaseModel, ConfigDict
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
+from auth_server.client_ip import client_ip
 from auth_server.config import load_config
 from auth_server.context import ContextRequest, ContextRequestRoute
 from auth_server.db.client import MultipleDocumentsReturned
 from auth_server.db.transaction_state import FlowState, TransactionState, get_transaction_state_db
+from auth_server.db.user_code_attempts import get_user_code_attempt_db, retry_after_seconds
 from auth_server.models.gnap import Client, FinishInteractionMethod, HashMethod
 from auth_server.templating import templates
 from auth_server.utils import get_hex_uuid4, get_interaction_hash, push_interaction_finish
@@ -424,12 +427,72 @@ async def user_code_input(request: ContextRequest) -> Response:
     return templates.TemplateResponse(request=request, name="user_code.jinja2", context={"request": request})
 
 
-@interaction_router.post("/code")
+ATTEMPT_DB_ERROR_LOG_INTERVAL = 60.0  # seconds between logged errors of the failed attempt store
+_last_attempt_db_error_log: float | None = None
+
+
+def _log_attempt_db_error(e: Exception) -> None:
+    global _last_attempt_db_error_log  # noqa: PLW0603
+    now = monotonic()
+    if _last_attempt_db_error_log is not None and now - _last_attempt_db_error_log < ATTEMPT_DB_ERROR_LOG_INTERVAL:
+        return
+    _last_attempt_db_error_log = now
+    logger.error(f"user code attempt limiting is not working, continuing without it: {e!r}")
+
+
+async def _reserve_user_code_attempt(ip: str) -> None:
+    """
+    Reserve an attempt before the code is looked up, so parallel guesses can not all pass a check before being counted.
+    Raise 429 if too many attempts have been made from ip. Fails open if the attempt store is unavailable.
+    """
+    config = load_config()
+    try:
+        attempt_db = await get_user_code_attempt_db()
+        if attempt_db is None:
+            return
+        reservation = await attempt_db.reserve(
+            ip, max_failures=config.user_code_max_failures_per_ip, window=config.user_code_failure_window
+        )
+    except Exception as e:  # the limiter must never break the endpoint, ensure_indexes raises RuntimeError
+        _log_attempt_db_error(e)
+        return
+    if reservation.retry_after is not None:
+        # blocked attempts are not counted and the code is not looked up
+        raise HTTPException(
+            status_code=429,
+            detail="too many attempts",
+            headers={"Retry-After": str(retry_after_seconds(reservation.retry_after))},
+        )
+    if reservation.attempts == config.user_code_max_failures_per_ip:
+        logger.warning(f"blocking user code attempts from {ip}: {reservation.attempts} attempts")
+
+
+async def _release_user_code_attempt(ip: str) -> None:
+    """Give back a reserved attempt that was no guess. Fails open if the attempt store is unavailable."""
+    try:
+        attempt_db = await get_user_code_attempt_db()
+        if attempt_db is not None:
+            await attempt_db.release(ip)
+    except Exception as e:
+        _log_attempt_db_error(e)
+
+
+@interaction_router.post(
+    "/code",
+    responses={
+        400: {"description": "Interaction not supported"},
+        404: {"description": "Transaction not found"},
+        429: {"description": "Too many failed attempts from this client, see the Retry-After header"},
+    },
+)
 async def user_code_finish(request: ContextRequest, user_code: str | None = Form(...)) -> Response:
     transaction_db = await get_transaction_state_db()
     if transaction_db is None:
         # if there is no database available no requests should get here
         raise HTTPException(status_code=400, detail="interaction not supported")
+
+    config = load_config()
+    ip = client_ip(request, hops=config.user_code_client_ip_hops) if config.user_code_block_enabled else None
 
     if user_code is None:
         # TODO: show error in template
@@ -443,6 +506,9 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
         # TODO: show error in template
         return templates.TemplateResponse(request=request, name="user_code.jinja2", context={"request": request})
 
+    if ip is not None:
+        await _reserve_user_code_attempt(ip)
+
     try:
         transaction_state = await transaction_db.get_state_by_user_code(user_code)
     except MultipleDocumentsReturned:
@@ -454,10 +520,16 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
     ):
         # the user code is single use and only opens a transaction waiting for its interaction to be started. It is
         # answered as an unknown code, so that the state of the transaction is not revealed.
-        logger.error(f"user code of transaction {transaction_state.transaction_id} is no longer usable")
-        transaction_state = None
+        # the code matched a real transaction, so this was no guess
+        logger.info(f"user code of transaction {transaction_state.transaction_id} is no longer usable")
+        if ip is not None:
+            await _release_user_code_attempt(ip)
+        raise HTTPException(status_code=404, detail="transaction not found")
     if transaction_state is None:
         raise HTTPException(status_code=404, detail="transaction not found")
+
+    if ip is not None:
+        await _release_user_code_attempt(ip)
 
     # now that we have found the transaction state use the redirect endpoint to continue the user authentication
     redirect_url = request.url_for("redirect", transaction_id=transaction_state.transaction_id)

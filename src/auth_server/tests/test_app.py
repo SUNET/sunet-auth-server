@@ -3,6 +3,7 @@ import base64
 import json
 import re
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
 from os import environ
@@ -19,7 +20,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives.hashes import SHA256
 from jwcrypto import jwk, jws, jwt
 from jwcrypto.common import base64url_encode
-from pymongo.errors import DuplicateKeyError
+from pydantic import ValidationError
+from pymongo.errors import AutoReconnect, DuplicateKeyError
 from starlette.testclient import TestClient
 from starlette.types import Message
 
@@ -30,8 +32,9 @@ from auth_server.cert_utils import (
     serialize_certificate,
     wrong_rfc8705_fingerprint,
 )
-from auth_server.config import ClientKey, load_config
-from auth_server.db.transaction_state import AuthSource, FlowState, TestState, TransactionState
+from auth_server.config import AuthServerConfig, ClientKey, load_config
+from auth_server.db.client import MultipleDocumentsReturned
+from auth_server.db.transaction_state import AuthSource, FlowState, TestState, TransactionState, TransactionStateDB
 from auth_server.flows import StopTransactionException, TestFlow
 from auth_server.middleware import JOSEPreparer
 from auth_server.models.claims import Claims, Confirmation
@@ -62,6 +65,7 @@ from auth_server.models.jose import (
     SymmetricJWK,
 )
 from auth_server.models.status import Status
+from auth_server.routers import interaction
 from auth_server.routers.interaction import (
     MAX_CLIENT_NAME_LENGTH,
     MAX_CLIENT_URI_LENGTH,
@@ -147,6 +151,8 @@ class TestAuthServer(TestCase):
         self.app = init_auth_server_api()
         self.client = TestClient(self.app)
         self.transaction_states = self.mongo_db.conn["auth_server"]["transaction_states"]
+        self.user_code_attempts = self.mongo_db.conn["auth_server"]["user_code_attempts"]
+        self.user_code_attempts.drop()
 
         with open(f"{self.datadir}/test.cert", "rb") as f:
             self.client_cert = x509.load_pem_x509_certificate(data=f.read())
@@ -178,6 +184,7 @@ class TestAuthServer(TestCase):
         self._clear_lru_cache()
         # clear transaction state db
         self.transaction_states.drop()
+        self.user_code_attempts.drop()
         # Clear environment variables
         environ.clear()
 
@@ -2026,6 +2033,172 @@ class TestAuthServer(TestCase):
         response = self._do_consent(transaction_id=transaction_id)
         assert response.status_code == 200
         assert "<h1>Interaction finished</h1>" in response.text
+
+    def _new_user_code(self: Self) -> str:
+        response = self.client.post(
+            "/transaction",
+            json={
+                "access_token": {"flags": ["bearer"]},
+                "client": {"key": {"proof": "test"}},
+                "interact": {"start": ["user_code"]},
+            },
+        )
+        assert response.status_code == 200
+        return response.json()["interact"]["user_code"]
+
+    def _post_user_code(self: Self, user_code: str, ip: str | None = "8.8.8.8") -> httpx.Response:
+        headers = {"X-Forwarded-For": ip} if ip is not None else {}
+        return self.client.post(
+            "/interaction/code", data={"user_code": user_code}, headers=headers, follow_redirects=False
+        )
+
+    def _fail_user_code(self: Self, count: int, ip: str = "8.8.8.8") -> None:
+        for _ in range(count):
+            assert self._post_user_code("doesnotexist", ip=ip).status_code == 404
+
+    def test_user_code_failures_block_ip(self: Self) -> None:
+        self._interaction_config()
+        user_code = self._new_user_code()
+        max_failures = load_config().user_code_max_failures_per_ip
+        self._fail_user_code(max_failures)
+
+        response = self._post_user_code(user_code)
+        assert response.status_code == 429
+        assert 1 <= int(response.headers["Retry-After"]) <= 600
+
+        # another client is not affected
+        assert self._post_user_code("doesnotexist", ip="8.8.4.4").status_code == 404
+
+    def test_user_code_block_logs_ip_not_code(self: Self) -> None:
+        self._interaction_config()
+        max_failures = load_config().user_code_max_failures_per_ip
+        with self.assertLogs("auth_server.routers.interaction", level="WARNING") as logs:
+            self._fail_user_code(max_failures)
+        assert len(logs.output) == 1
+        assert "8.8.8.8" in logs.output[0]
+        assert "doesnotexist" not in logs.output[0]
+
+    def test_user_code_block_not_evaded_by_left_most_value(self: Self) -> None:
+        self._interaction_config()
+        max_failures = load_config().user_code_max_failures_per_ip
+        for i in range(max_failures):
+            response = self._post_user_code("doesnotexist", ip=f"10.9.9.{i}, 8.8.8.8")
+            assert response.status_code == 404
+        response = self._post_user_code("doesnotexist", ip="10.9.9.200, 8.8.8.8")
+        assert response.status_code == 429
+
+    def test_user_code_blocked_attempts_are_not_counted(self: Self) -> None:
+        self._interaction_config()
+        max_failures = load_config().user_code_max_failures_per_ip
+        self._fail_user_code(max_failures)
+        for _ in range(3):
+            assert self._post_user_code("doesnotexist").status_code == 429
+        doc = self.user_code_attempts.find_one({"_id": "8.8.8.8"})
+        assert doc is not None
+        assert doc["count"] == max_failures
+
+    def test_user_code_block_lifted_after_window(self: Self) -> None:
+        self._interaction_config()
+        user_code = self._new_user_code()
+        max_failures = load_config().user_code_max_failures_per_ip
+        self._fail_user_code(max_failures)
+        assert self._post_user_code(user_code).status_code == 429
+
+        # move the clock, never write an expiry in the past as the TTL monitor would remove the document
+        later = utc_now() + load_config().user_code_failure_window + timedelta(seconds=1)
+        with patch("auth_server.db.user_code_attempts.utc_now", return_value=later):
+            assert self._post_user_code(user_code).status_code == 303
+
+    def test_user_code_unusable_code_is_not_counted(self: Self) -> None:
+        self._interaction_config()
+        used_code = self._new_user_code()
+        assert self._post_user_code(used_code, ip="4.4.4.1").status_code == 303
+        # a code of a transaction that is not pending is not usable, but it is no guess: the reservation is released
+        self.transaction_states.update_one({"user_code": used_code}, {"$set": {"flow_state": "approved"}})
+        with self.assertLogs("auth_server.routers.interaction", level="INFO") as logs:
+            assert self._post_user_code(used_code, ip="4.4.4.2").status_code == 404
+        assert [r.levelname for r in logs.records] == ["INFO"]
+        doc = self.user_code_attempts.find_one({"_id": "4.4.4.2"})
+        assert doc is not None
+        assert doc["count"] == 0
+        # input without a lookup does not touch the counter
+        assert self._post_user_code("not alnum!", ip="4.4.4.3").status_code == 200
+        assert self.user_code_attempts.find_one({"_id": "4.4.4.3"}) is None
+
+    def test_user_code_unknown_code_is_counted(self: Self) -> None:
+        self._interaction_config()
+        assert self._post_user_code("doesnotexist", ip="4.4.4.4").status_code == 404
+        doc = self.user_code_attempts.find_one({"_id": "4.4.4.4"})
+        assert doc is not None
+        assert doc["count"] == 1
+
+    def test_user_code_multiple_documents_is_counted(self: Self) -> None:
+        self._interaction_config()
+        with patch(
+            "auth_server.db.transaction_state.TransactionStateDB.get_state_by_user_code",
+            AsyncMock(side_effect=MultipleDocumentsReturned("multiple")),
+        ):
+            assert self._post_user_code("abc123").status_code == 404
+        doc = self.user_code_attempts.find_one({"_id": "8.8.8.8"})
+        assert doc is not None
+        assert doc["count"] == 1
+
+    def test_user_code_parallel_guesses_do_not_exceed_limit(self: Self) -> None:
+        self._interaction_config()
+        max_failures = load_config().user_code_max_failures_per_ip
+        original = TransactionStateDB.get_state_by_user_code
+        lookups = []
+
+        async def counting(db: TransactionStateDB, user_code: str) -> TransactionState | None:
+            lookups.append(user_code)
+            return await original(db, user_code)
+
+        with patch.object(TransactionStateDB, "get_state_by_user_code", counting):
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                responses = list(pool.map(lambda i: self._post_user_code(f"nope{i}"), range(50)))
+        assert len(lookups) == max_failures
+        assert sorted(r.status_code for r in responses).count(404) == max_failures
+        assert sorted(r.status_code for r in responses).count(429) == 50 - max_failures
+
+    def test_user_code_success_does_not_reset_failures(self: Self) -> None:
+        self._interaction_config()
+        user_code = self._new_user_code()
+        self._fail_user_code(2)
+        assert self._post_user_code(user_code).status_code == 303
+        doc = self.user_code_attempts.find_one({"_id": "8.8.8.8"})
+        assert doc is not None
+        assert doc["count"] == 2
+
+    def test_user_code_block_disabled(self: Self) -> None:
+        self.config["user_code_block_enabled"] = "false"
+        self._interaction_config()
+        user_code = self._new_user_code()
+        self._fail_user_code(load_config().user_code_max_failures_per_ip + 2)
+        assert self._post_user_code(user_code).status_code == 303
+        assert self.user_code_attempts.count_documents({}) == 0
+
+    def test_user_code_block_fails_open(self: Self) -> None:
+        self._interaction_config()
+        user_code = self._new_user_code()
+        for error in (AutoReconnect("down"), RuntimeError("index setup failed")):
+            interaction._last_attempt_db_error_log = None
+            with (
+                patch("auth_server.db.user_code_attempts.UserCodeAttemptDB.reserve", AsyncMock(side_effect=error)),
+                patch("auth_server.db.user_code_attempts.UserCodeAttemptDB.release", AsyncMock(side_effect=error)),
+            ):
+                with self.assertLogs("auth_server.routers.interaction", level="ERROR") as logs:
+                    assert self._post_user_code("doesnotexist").status_code == 404
+                assert "doesnotexist" not in logs.output[0]
+                assert self._post_user_code(user_code).status_code == 303
+
+    def test_user_code_config_validation(self: Self) -> None:
+        for bad in (
+            {"user_code_max_failures_per_ip": 0},
+            {"user_code_failure_window": timedelta(0)},
+            {"user_code_client_ip_hops": -1},
+        ):
+            with self.assertRaises(ValidationError):
+                AuthServerConfig(**bad)
 
     def _interaction_config(self: Self) -> None:
         self.config["auth_flows"] = json.dumps(["TestFlow"])

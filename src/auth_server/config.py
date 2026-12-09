@@ -109,6 +109,12 @@ class AuthServerConfig(BaseSettings):
     mongo_connect_timeout: timedelta = Field(default=timedelta(seconds=2), gt=timedelta(0))
     mongo_socket_timeout: timedelta = Field(default=timedelta(seconds=3), gt=timedelta(0))
     transaction_state_expires_in: timedelta = Field(default=timedelta(minutes=10))
+    # Blocking of clients (by IP) that guess user codes, see the user code guessing section of the README
+    user_code_block_enabled: bool = True
+    user_code_max_failures_per_ip: int = Field(default=10, gt=0)
+    user_code_failure_window: timedelta = Field(default=timedelta(minutes=10), gt=timedelta(0))
+    # number of trusted proxy hops that append to X-Forwarded-For, counted from the right, 0 ignores the header
+    user_code_client_ip_hops: int = Field(default=1, ge=0)
     pysaml2_config_path: Path | None = Field(default=None)
     pysaml2_config_name: str = "SAML_CONFIG"
     saml2_discovery_service_url: AnyUrl | None = None
