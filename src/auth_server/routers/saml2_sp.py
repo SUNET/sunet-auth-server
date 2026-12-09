@@ -147,6 +147,19 @@ async def discovery_service_response(
 
 
 async def redirect_to_idp(saml2_sp: SAML2SP, authn_id: AuthnRequestRef, idp_entity_id: str) -> RedirectResponse:
+    # check the transaction first: a missing or expired one must neither cause a metadata fetch nor send the user to
+    # the IdP without the requested authentication context
+    transaction_db = await get_transaction_state_db()
+    if transaction_db is None:
+        logger.error("No transaction db found")
+        raise HTTPException(status_code=400, detail="SAML authentication misconfigured")
+    transaction_id = saml2_sp.authn_req_cache[authn_id]
+    assert isinstance(transaction_id, str)  # please mypy
+    transaction_state = await transaction_db.get_state_by_transaction_id(transaction_id=transaction_id)
+    if transaction_state is None:
+        logger.error(f"transaction {transaction_id} not found, can not create authn request")
+        raise HTTPException(status_code=404, detail="transaction not found")
+
     await prefetch_idp_metadata(saml2_sp, idp_entity_id)
     try:
         _found_idp = saml2_sp.client.config.metadata[idp_entity_id]
@@ -157,20 +170,8 @@ async def redirect_to_idp(saml2_sp: SAML2SP, authn_id: AuthnRequestRef, idp_enti
         logger.error(f"Requested entity {log_safe(idp_entity_id)} has no IDPSSODescriptor")
         raise HTTPException(status_code=400, detail="requested entity is not an IdP")
 
-    transaction_db = await get_transaction_state_db()
-    if transaction_db is None:
-        logger.error("No transaction db found")
-        raise HTTPException(status_code=400, detail="SAML authentication misconfigured")
-
     # get any requested authentication context from subject request
     required_loa = None
-    transaction_id = saml2_sp.authn_req_cache[authn_id]
-    assert isinstance(transaction_id, str)  # please mypy
-    transaction_state = await transaction_db.get_state_by_transaction_id(transaction_id=transaction_id)
-    if transaction_state is None:
-        # missing or expired, do not send the user to the IdP without the requested authentication context
-        logger.error(f"transaction {transaction_id} not found, can not create authn request")
-        raise HTTPException(status_code=404, detail="transaction not found")
     if transaction_state.requested_subject.authentication_context is not None:
         required_loa = transaction_state.requested_subject.authentication_context
 

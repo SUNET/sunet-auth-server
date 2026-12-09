@@ -593,11 +593,14 @@ class TestSAMLSP(TestCase):
         expired_at = self._get_transaction_state_by_id(transaction_id).expires_at.replace(tzinfo=UTC)
         with (
             patch("auth_server.db.transaction_state.utc_now", return_value=expired_at + timedelta(seconds=1)),
+            patch("auth_server.routers.saml2_sp.prefetch_idp_metadata", new_callable=AsyncMock) as prefetch,
             patch("auth_server.routers.saml2_sp.get_authn_request", new_callable=AsyncMock) as get_authn_request,
         ):
             response = self.client.get(discovery_response_url, follow_redirects=False)
         assert response.status_code == 404
         assert response.json()["detail"] == "transaction not found"
+        # no metadata is fetched for the IdP of an expired transaction
+        prefetch.assert_not_called()
         get_authn_request.assert_not_called()
 
     def test_get_metadata(self: Self) -> None:
