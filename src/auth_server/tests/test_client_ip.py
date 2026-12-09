@@ -20,16 +20,16 @@ def _request(xff: list[str] | None = None, peer: str | None = "192.0.2.99") -> R
 class TestClientIP(TestCase):
     def setUp(self: Self) -> None:
         # patch.object restores the module state after each test
-        for name, value in (("_last_chain_warning", None), ("_warned_private", False)):
+        for name, value in (("_last_chain_log", None), ("_warned_private", False)):
             patcher = patch.object(client_ip_module, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def test_one_hop_uses_last_value(self: Self) -> None:
-        assert client_ip(_request(["4.4.4.4, 8.8.8.8"]), hops=1) == "8.8.8.8"
+    def test_one_hop_one_value(self: Self) -> None:
+        assert client_ip(_request(["8.8.8.8"]), hops=1) == "8.8.8.8"
 
-    def test_two_hops(self: Self) -> None:
-        assert client_ip(_request(["1.1.1.1, 4.4.4.4, 8.8.8.8"]), hops=2) == "4.4.4.4"
+    def test_two_hops_uses_first_value(self: Self) -> None:
+        assert client_ip(_request(["4.4.4.4, 8.8.8.8"]), hops=2) == "4.4.4.4"
 
     def test_zero_hops_uses_peer(self: Self) -> None:
         assert client_ip(_request(["4.4.4.4"], peer="203.0.113.9"), hops=0) == "203.0.113.9"
@@ -44,51 +44,55 @@ class TestClientIP(TestCase):
     def test_ipv4_mapped_peer_is_normalised(self: Self) -> None:
         assert client_ip(_request(None, peer="::ffff:8.8.8.8"), hops=0) == "8.8.8.8"
 
-    def test_spoofed_left_values_ignored(self: Self) -> None:
-        for spoofed in ("1.1.1.1", "2.2.2.2", "garbage"):
-            assert client_ip(_request([f"{spoofed}, 8.8.8.8"]), hops=1) == "8.8.8.8"
-
     def test_several_header_lines_are_combined(self: Self) -> None:
-        assert client_ip(_request(["1.1.1.1", "4.4.4.4", "8.8.8.8"]), hops=1) == "8.8.8.8"
-        assert client_ip(_request(["1.1.1.1", "4.4.4.4", "8.8.8.8"]), hops=2) == "4.4.4.4"
+        assert client_ip(_request(["4.4.4.4", "8.8.8.8"]), hops=2) == "4.4.4.4"
+        with self.assertLogs("auth_server.client_ip", level="ERROR"):
+            assert client_ip(_request(["1.1.1.1", "8.8.8.8"]), hops=1) == "unknown"
 
-    def test_invalid_value_falls_back_to_right_most_valid(self: Self) -> None:
-        with self.assertLogs("auth_server.client_ip", level="WARNING") as logs:
-            assert client_ip(_request(["1.1.1.1, 4.4.4.4, not-an-ip"]), hops=1) == "4.4.4.4"
+    def test_too_many_values_is_unknown(self: Self) -> None:
+        with self.assertLogs("auth_server.client_ip", level="ERROR"):
+            assert client_ip(_request(["1.1.1.1, 8.8.8.8"]), hops=1) == "unknown"
+
+    def test_too_few_values_is_unknown(self: Self) -> None:
+        with self.assertLogs("auth_server.client_ip", level="ERROR"):
+            assert client_ip(_request(["8.8.8.8"]), hops=2) == "unknown"
+
+    def test_invalid_value_is_unknown(self: Self) -> None:
+        with self.assertLogs("auth_server.client_ip", level="ERROR") as logs:
+            assert client_ip(_request(["not-an-ip"]), hops=1) == "unknown"
         assert "user_code_client_ip_hops" in logs.output[0]
+        assert "not-an-ip" not in logs.output[0]
+        assert client_ip(_request(["foo, bar"]), hops=2) == "unknown"
 
-    def test_invalid_everywhere_is_unknown(self: Self) -> None:
-        assert client_ip(_request(["foo, bar"]), hops=1) == "unknown"
-
-    def test_short_chain_never_uses_spoofed_left_value(self: Self) -> None:
-        with self.assertLogs("auth_server.client_ip", level="WARNING"):
-            assert client_ip(_request(["8.8.8.8"]), hops=2) == "8.8.8.8"
-        with (
-            patch.object(client_ip_module, "_last_chain_warning", None),
-            self.assertLogs("auth_server.client_ip", level="WARNING"),
-        ):
-            # hops 3 but the client sent one value: the right-most is the only candidate, never the left-most
-            assert client_ip(_request(["1.1.1.1, 8.8.8.8"]), hops=3) == "8.8.8.8"
+    def test_padded_rotating_values_share_one_key(self: Self) -> None:
+        keys = set()
+        with self.assertLogs("auth_server.client_ip", level="ERROR"):
+            for i in range(20):
+                keys.add(client_ip(_request([f"198.51.100.{i + 1}, 8.8.8.8"]), hops=1))
+        assert keys == {"unknown"}
 
     def test_port_and_brackets_are_stripped(self: Self) -> None:
-        assert client_ip(_request(["1.1.1.1, 8.8.8.8:5555"]), hops=1) == "8.8.8.8"
+        assert client_ip(_request(["8.8.8.8:5555"]), hops=1) == "8.8.8.8"
         assert client_ip(_request(["[2001:db8:1:2::1]"]), hops=1) == "2001:db8:1:2::/64"
         assert client_ip(_request(["[2001:db8:1:2::1]:443"]), hops=1) == "2001:db8:1:2::/64"
         assert client_ip(_request(["2001:db8:1:2::1"]), hops=1) == "2001:db8:1:2::/64"
 
     def test_malformed_port_or_bracket_is_invalid(self: Self) -> None:
-        assert client_ip(_request(["8.8.8.8:abc"]), hops=1) == "unknown"
-        assert client_ip(_request(["[2001:db8::1"]), hops=1) == "unknown"
-        assert client_ip(_request(["[2001:db8::1]x"]), hops=1) == "unknown"
+        with self.assertLogs("auth_server.client_ip", level="ERROR"):
+            assert client_ip(_request(["8.8.8.8:abc"]), hops=1) == "unknown"
+            assert client_ip(_request(["[2001:db8::1"]), hops=1) == "unknown"
+            assert client_ip(_request(["[2001:db8::1]x"]), hops=1) == "unknown"
 
-    def test_chain_warning_is_rate_limited(self: Self) -> None:
-        with self.assertLogs("auth_server.client_ip", level="WARNING") as logs:
-            client_ip(_request(["8.8.8.8"]), hops=2)
-            client_ip(_request(["8.8.8.8"]), hops=2)
+    def test_mismatch_error_is_rate_limited_and_hides_header(self: Self) -> None:
+        with self.assertLogs("auth_server.client_ip", level="ERROR") as logs:
+            client_ip(_request(["9.9.9.9, 8.8.8.8"]), hops=1)
+            client_ip(_request(["9.9.9.9, 8.8.8.8"]), hops=1)
         assert len(logs.output) == 1
+        assert "overwrite" in logs.output[0]
+        assert "9.9.9.9" not in logs.output[0]
         with (
-            patch.object(client_ip_module, "_last_chain_warning", monotonic() - 61),
-            self.assertLogs("auth_server.client_ip", level="WARNING") as logs,
+            patch.object(client_ip_module, "_last_chain_log", monotonic() - 61),
+            self.assertLogs("auth_server.client_ip", level="ERROR") as logs,
         ):
             client_ip(_request(["8.8.8.8"]), hops=2)
         assert len(logs.output) == 1

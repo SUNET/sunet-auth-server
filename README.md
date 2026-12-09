@@ -95,7 +95,7 @@ The server is configured using environment variables or a YAML configuration fil
 | `USER_CODE_BLOCK_ENABLED` | Block clients (by IP) with too many failed user code attempts, see [User code guessing](#user-code-guessing) | `true` |
 | `USER_CODE_MAX_FAILURES_PER_IP` | Failed user code attempts per client IP and window before the IP is blocked | 10 |
 | `USER_CODE_FAILURE_WINDOW` | Length of the fixed window failures are counted in, and of the block | 10 minutes |
-| `USER_CODE_CLIENT_IP_HOPS` | Number of trusted proxy hops appending to `X-Forwarded-For`, counted from the right, `0` ignores the header | 1 |
+| `USER_CODE_CLIENT_IP_HOPS` | Exact number of values `X-Forwarded-For` must have (the proxy overwrites it), `0` ignores the header | 1 |
 | `SIGNING_KEY_ID` | Key ID for signing tokens | `default` |
 
 ### Authentication Flows
@@ -304,8 +304,8 @@ and the URI binding loses its meaning.
 
 Note that the default `--forwarded-allow-ips='*'` in `docker/start-fastapi.sh` makes uvicorn trust every sender: it
 sets `request.client.host` (and the IP in the gunicorn access log) to the left-most `X-Forwarded-For` value, which a
-client controls. The user code limiter therefore parses the header itself, counted from the right, and does not use
-`request.client.host` while the header is present.
+client controls. The user code limiter therefore parses the header itself and does not use `request.client.host` while
+the header is present.
 
 ### User code guessing
 
@@ -317,9 +317,10 @@ reservation is given back when the code matches a transaction (a success, or a c
 requests do not look the code up and are not counted, and a successful attempt does not reset the counter. IPv6
 clients are counted per /64. If MongoDB is unavailable the limiter fails open and logs an error (at most once per minute).
 
-The client IP is taken from `X-Forwarded-For`, counted from the right: `user_code_client_ip_hops` is the number of
-trusted proxy hops that append to the header. `1` (default) uses the last value, the address the outer haproxy saw. Use
-`2` if the inner haproxy also has `option forwardfor`, and `0` to ignore the header and use the socket peer. Note
+The client IP is taken from `X-Forwarded-For`, using the overwrite model: the proxy must REPLACE the header with the
+address it saw, so the header has exactly `user_code_client_ip_hops` values and the client is the first one. `1`
+(default) means exactly one value. Use `2` if the inner haproxy also has `option forwardfor` and so appends the address
+of the outer haproxy (the client is still the first value). `0` ignores the header and uses the socket peer. Note
 that `0` only gives the real socket peer if uvicorn's proxy header processing is disabled. uvicorn replaces
 `request.client.host` with the left-most, client controlled `X-Forwarded-For` value for every request from an address in
 `forwarded_allow_ips`: with the default `'*'` that is every sender, and with a list of proxy addresses it is every request
@@ -328,10 +329,23 @@ limiter key for each request. Use `0` only with proxy header processing turned o
 gunicorn set `forwarded_allow_ips` to an address no sender has), which also means the app sees the proxy address as the
 client when it is behind one. Behind a proxy use `user_code_client_ip_hops` of `1` or more instead.
 
-- If the app is reachable without the proxy, the header is attacker controlled and the limit can be evaded.
-- A wrong `user_code_client_ip_hops` makes every client share the proxy address, which locks everyone out
-  together after a few failures. The server logs a warning containing `check user_code_client_ip_hops` the first time
-  the address is private or loopback, and a warning (at most once per minute) when the header has too few values.
+The outer haproxy must overwrite the header, and must not use `option forwardfor`, which keeps client supplied lines:
+
+```
+http-request set-header X-Forwarded-For %[src]
+```
+
+A header with another number of values, or a client value that is not an IP address, is counted under one shared key
+`unknown` and logged as an error (at most once per minute, without the header content). Such a request never picks a
+fresh key, but all of them share one limit. A header the client padded with extra values can therefore not evade the
+limit.
+
+- If the app is reachable without the proxy, a client can send any single value and pick its own limiter key. Only
+  network rules (or `forwarded_allow_ips` listing only the proxy) prevent that.
+- A wrong `user_code_client_ip_hops`, or a proxy that does not overwrite the header, puts every client in the shared
+  `unknown` key, which locks everyone out together after a few failures. Check the error log. A wrong value that still
+  parses and is a proxy address is also shared: the server logs a warning containing `check user_code_client_ip_hops`
+  the first time the address is private or loopback.
 
 The window is fixed, so an attacker can get up to twice the limit through around a window boundary. Counters are stored
 in the `user_code_attempts` collection (one document per IP). A TTL index removes old documents but is optional: the
@@ -355,8 +369,9 @@ frontend https
     http-response sc-inc-gpc0(0) if { sc_tracked(0) } { status 404 }
 ```
 
-On the inner haproxy track `req.hdr_ip(x-forwarded-for,-1)` instead of `src`. That is right when the inner haproxy
-does not add its own `X-Forwarded-For`; if it does (`option forwardfor`), use `-2`.
+On the inner haproxy track `req.hdr_ip(x-forwarded-for,-1)` instead of `src`. The outer haproxy overwrites the header,
+so it has a single value, the real client, and the inner haproxy passes it through unchanged. If the inner haproxy
+also has `option forwardfor`, it appends the outer haproxy address and the client is the first of two values: use `-2`.
 
 ## API Endpoints
 

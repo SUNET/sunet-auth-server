@@ -9,19 +9,22 @@ __author__ = "lundberg"
 logger = logging.getLogger(__name__)
 
 UNKNOWN_CLIENT = "unknown"
-CHAIN_WARNING_INTERVAL = 60.0  # seconds between warnings about an X-Forwarded-For chain that does not fit the hops
+CHAIN_LOG_INTERVAL = 60.0  # seconds between errors about an X-Forwarded-For header that does not fit the hops
 
-_last_chain_warning: float | None = None
+_last_chain_log: float | None = None
 _warned_private = False
 
 
-def _warn_chain_mismatch(hops: int) -> None:
-    global _last_chain_warning  # noqa: PLW0603
+def _log_chain_mismatch(hops: int) -> None:
+    global _last_chain_log  # noqa: PLW0603
     now = monotonic()
-    if _last_chain_warning is not None and now - _last_chain_warning < CHAIN_WARNING_INTERVAL:
+    if _last_chain_log is not None and now - _last_chain_log < CHAIN_LOG_INTERVAL:
         return
-    _last_chain_warning = now
-    logger.warning(f"X-Forwarded-For does not match user_code_client_ip_hops={hops}")
+    _last_chain_log = now
+    logger.error(
+        f"X-Forwarded-For does not have exactly user_code_client_ip_hops={hops} valid values, the proxy must "
+        "overwrite X-Forwarded-For. Such requests share one limit"
+    )
 
 
 def _key(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
@@ -70,9 +73,12 @@ def client_ip(request: Request, hops: int) -> str:
     """
     Return the key identifying the client of a request, for limiting failed attempts.
 
-    The address is taken from the X-Forwarded-For header counted from the right, as the values added by the trusted
-    proxies are the only ones a client can not choose. request.client.host is not used while the header is present:
-    the server may be configured to take the left-most, client controlled, value for it.
+    Overwrite model: the proxy in front of the app must REPLACE X-Forwarded-For with the address it saw, so the header
+    has exactly `hops` values and the client is the first one (values[-hops]). In the append model the number of values
+    is client controlled: a client can pad the header and pick its own key, which disables the limit. Therefore a
+    header with another number of values, or a client value that does not parse, is never used: all such requests share
+    the key UNKNOWN_CLIENT and an error is logged. request.client.host is not used while the header is present: the
+    server may be configured to take the left-most, client controlled, value for it.
     """
     peer = request.client.host if request.client is not None else UNKNOWN_CLIENT
     peer_address = _parse(peer)
@@ -85,13 +91,9 @@ def client_ip(request: Request, hops: int) -> str:
             _warn_if_private(peer_address)
         return peer_key
     values = [value.strip() for value in header.split(",")]
-    address = _parse(values[-hops]) if len(values) >= hops else None
+    address = _parse(values[-hops]) if len(values) == hops else None
     if address is None:
-        # never fall back to the left-most value, the client controls it. The right-most value that parses was
-        # added by the proxy closest to the app.
-        _warn_chain_mismatch(hops)
-        address = next((a for a in map(_parse, reversed(values)) if a is not None), None)
-        if address is None:
-            return UNKNOWN_CLIENT
+        _log_chain_mismatch(hops)
+        return UNKNOWN_CLIENT
     _warn_if_private(address)
     return _key(address)

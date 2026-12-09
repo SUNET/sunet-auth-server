@@ -2078,14 +2078,25 @@ class TestAuthServer(TestCase):
         assert "8.8.8.8" in logs.output[0]
         assert "doesnotexist" not in logs.output[0]
 
-    def test_user_code_block_not_evaded_by_left_most_value(self: Self) -> None:
+    def test_user_code_block_not_evaded_by_padded_rotating_values(self: Self) -> None:
         self._interaction_config()
         max_failures = load_config().user_code_max_failures_per_ip
+        # the client pads X-Forwarded-For with a fresh value each time: all land in the shared "unknown" key
         for i in range(max_failures):
             response = self._post_user_code("doesnotexist", ip=f"10.9.9.{i}, 8.8.8.8")
             assert response.status_code == 404
-        response = self._post_user_code("doesnotexist", ip="10.9.9.200, 8.8.8.8")
-        assert response.status_code == 429
+        for i in range(20):
+            response = self._post_user_code("doesnotexist", ip=f"10.9.8.{i}, 8.8.8.8")
+            assert response.status_code == 429
+
+    def test_user_code_unparseable_value_shares_unknown_key(self: Self) -> None:
+        self._interaction_config()
+        max_failures = load_config().user_code_max_failures_per_ip
+        for i in range(max_failures):
+            assert self._post_user_code("doesnotexist", ip=f"garbage{i}").status_code == 404
+        assert self._post_user_code("doesnotexist", ip="garbage-other").status_code == 429
+        # a well formed single value is a different client
+        assert self._post_user_code("doesnotexist", ip="8.8.4.4").status_code == 404
 
     def test_user_code_blocked_attempts_are_not_counted(self: Self) -> None:
         self._interaction_config()
