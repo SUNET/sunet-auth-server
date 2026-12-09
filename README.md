@@ -293,8 +293,10 @@ rewrites host or port makes the server see another URL than the client signed. E
 `proof_external_base_url` to the public base URL (scheme, host and port only, no credentials, path, query or
 fragment, for example `https://auth.example.com`), which is the recommended option, or run uvicorn/gunicorn with proxy
 headers support (`--proxy-headers --forwarded-allow-ips=<proxy address>`) so the scheme and host are restored.
-The path and query must be the same after the proxy as they were for the client. The only forwarded header the auth
-server reads itself is `X-Forwarded-For`, for [user code guessing](#user-code-guessing).
+The path and query must be the same after the proxy as they were for the client. The auth server reads two forwarded
+headers itself: `X-Forwarded-For`, for [user code guessing](#user-code-guessing), and `Client-Cert`, the client
+certificate for `mtls` proofing (see [mTLS trust boundary](#mtls-trust-boundary)). The proxy must overwrite both and
+never pass on a client supplied value.
 
 If you use `--forwarded-allow-ips`, list only the proxy address. Any address in that list can set the scheme and host
 the server reconstructs, so a broad list (such as `*` or client-routable space) lets a client sign a forged authority
