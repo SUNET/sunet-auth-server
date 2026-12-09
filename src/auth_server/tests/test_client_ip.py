@@ -31,6 +31,16 @@ class TestClientIP(TestCase):
     def test_zero_hops_uses_peer(self: Self) -> None:
         assert client_ip(_request(["4.4.4.4"], peer="203.0.113.9"), hops=0) == "203.0.113.9"
 
+    def test_ipv6_peer_is_grouped_by_64(self: Self) -> None:
+        # the peer is used with hops 0 and when there is no header, rotating addresses in one /64 must not help
+        for peer in ("2001:db8:1:2::1", "2001:db8:1:2:ffff:ffff:ffff:ffff"):
+            assert client_ip(_request(["4.4.4.4"], peer=peer), hops=0) == "2001:db8:1:2::/64"
+            assert client_ip(_request(None, peer=peer), hops=1) == "2001:db8:1:2::/64"
+            assert client_ip(_request([" "], peer=peer), hops=1) == "2001:db8:1:2::/64"
+
+    def test_ipv4_mapped_peer_is_normalised(self: Self) -> None:
+        assert client_ip(_request(None, peer="::ffff:8.8.8.8"), hops=0) == "8.8.8.8"
+
     def test_spoofed_left_values_ignored(self: Self) -> None:
         for spoofed in ("1.1.1.1", "2.2.2.2", "garbage"):
             assert client_ip(_request([f"{spoofed}, 8.8.8.8"]), hops=1) == "8.8.8.8"

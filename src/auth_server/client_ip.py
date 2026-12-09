@@ -75,14 +75,15 @@ def client_ip(request: Request, hops: int) -> str:
     the server may be configured to take the left-most, client controlled, value for it.
     """
     peer = request.client.host if request.client is not None else UNKNOWN_CLIENT
+    peer_address = _parse(peer)
+    peer_key = _key(peer_address) if peer_address is not None else peer  # a peer that is no IP is used as is
     if hops == 0:
-        return peer
+        return peer_key
     header = ",".join(request.headers.getlist("x-forwarded-for"))
     if not header.strip():
-        peer_address = _parse(peer)
         if peer_address is not None:
             _warn_if_private(peer_address)
-        return peer
+        return peer_key
     values = [value.strip() for value in header.split(",")]
     address = _parse(values[-hops]) if len(values) >= hops else None
     if address is None:
