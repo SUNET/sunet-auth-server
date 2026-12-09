@@ -27,7 +27,6 @@ from auth_server.models.gnap import (
     SubjectAssertionFormat,
 )
 from auth_server.models.jose import ECJWK, JWKS, OKPJWK, RSAJWK, SymmetricJWK
-from auth_server.time_utils import utc_now
 from auth_server.utils import get_hex_uuid4, get_signing_key, load_jwks
 
 __author__ = "lundberg"
@@ -250,18 +249,14 @@ async def continue_transaction(
         )
         if rotated_doc is None:
             # the user may have denied the request after this request loaded the transaction: the token is not rotated
-            # then, so the client can still remove the transaction with it
+            # then, so the client can still remove the transaction with it. An expired transaction is not found.
             try:
                 current_doc = await transaction_db.get_document_by_continue_access_token(
                     continue_access_token=current_continue_access_token
                 )
             except MultipleDocumentsReturned:
                 current_doc = None
-            if (
-                current_doc is not None
-                and current_doc.get("flow_state") == FlowState.DENIED.value
-                and flow.load_state(state=current_doc).expires_at > utc_now()
-            ):
+            if current_doc is not None and current_doc.get("flow_state") == FlowState.DENIED.value:
                 raise GNAPErrorException(
                     status_code=403,
                     error_code=ErrorCode.USER_DENIED,

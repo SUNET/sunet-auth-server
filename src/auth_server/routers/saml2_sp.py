@@ -167,7 +167,11 @@ async def redirect_to_idp(saml2_sp: SAML2SP, authn_id: AuthnRequestRef, idp_enti
     transaction_id = saml2_sp.authn_req_cache[authn_id]
     assert isinstance(transaction_id, str)  # please mypy
     transaction_state = await transaction_db.get_state_by_transaction_id(transaction_id=transaction_id)
-    if transaction_state is not None and transaction_state.requested_subject.authentication_context is not None:
+    if transaction_state is None:
+        # missing or expired, do not send the user to the IdP without the requested authentication context
+        logger.error(f"transaction {transaction_id} not found, can not create authn request")
+        raise HTTPException(status_code=404, detail="transaction not found")
+    if transaction_state.requested_subject.authentication_context is not None:
         required_loa = transaction_state.requested_subject.authentication_context
 
     logger.info(f"creating authn request, idp {log_safe(idp_entity_id)} will be used")

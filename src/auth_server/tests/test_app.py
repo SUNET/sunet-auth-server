@@ -2003,7 +2003,9 @@ class TestAuthServer(TestCase):
     def _insert_duplicates(self: Self, **fields: str) -> None:
         """Insert two transactions with the same references, as if the unique indexes were missing"""
         for i in range(2):
-            self.transaction_states.insert_one({"transaction_id": f"duplicate-{i}", **fields})
+            self.transaction_states.insert_one(
+                {"transaction_id": f"duplicate-{i}", "expires_at": utc_now() + timedelta(minutes=10), **fields}
+            )
 
     def test_duplicate_user_code_gives_404(self: Self) -> None:
         self._interaction_config()
@@ -2594,10 +2596,9 @@ class TestAuthServer(TestCase):
         and the clock of the transaction store is moved past it until the end of the test. Returns the stored expiry.
         """
         expires_at = self._aware(self._get_transaction_doc(transaction_id)["expires_at"])
-        for target in ("auth_server.db.transaction_state.utc_now", "auth_server.routers.root.utc_now"):
-            patcher = patch(target, return_value=expires_at + timedelta(seconds=1))
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch("auth_server.db.transaction_state.utc_now", return_value=expires_at + timedelta(seconds=1))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         return expires_at
 
     def _authenticated_consent_page(self: Self, transaction_id: str) -> str:
@@ -2616,9 +2617,11 @@ class TestAuthServer(TestCase):
         self._expire_transaction(transaction_id)
         before = self._get_transaction_doc(transaction_id)
 
+        # an expired transaction is not found, the same as a removed one
         response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
-        assert response.status_code == 401
+        assert response.status_code == 404
         assert response.json()["error"]["code"] == "invalid_continuation"
+        assert response.json()["error"]["description"] == "transaction not found"
         assert self._get_transaction_doc(transaction_id) == before
 
     def test_finalize_of_expired_transaction_is_rejected(self: Self) -> None:
@@ -2630,8 +2633,9 @@ class TestAuthServer(TestCase):
         before = self._get_transaction_doc(transaction_id)
 
         response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
-        assert response.status_code == 401
+        assert response.status_code == 404
         assert response.json()["error"]["code"] == "invalid_continuation"
+        assert response.json()["error"]["description"] == "transaction not found"
         assert "access_token" not in response.json()
         assert self._get_transaction_doc(transaction_id) == before
 
@@ -2644,8 +2648,130 @@ class TestAuthServer(TestCase):
         response = self.client.post(
             f"/interaction/consent/{transaction_id}", data={"csrf_token": csrf_token, "decision": "approve"}
         )
-        assert response.status_code == 400
+        assert response.status_code == 404
         assert self._get_transaction_doc(transaction_id) == before
+
+    def test_delete_of_expired_transaction_is_not_found(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        token = continue_response["access_token"]["value"]
+        self._expire_transaction(transaction_id)
+
+        response = self.client.delete(continue_response["uri"], headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "invalid_continuation"
+        # left for the TTL monitor
+        assert self._get_transaction_doc(transaction_id)["continue_access_token"] == token
+
+    def test_stale_poll_after_deny_of_expired_transaction(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        token = continue_response["access_token"]["value"]
+        snapshot = self._get_transaction_doc(transaction_id)
+        self.transaction_states.update_one(
+            {"transaction_id": transaction_id}, {"$set": {"flow_state": FlowState.DENIED.value}}
+        )
+        self._expire_transaction(transaction_id)
+
+        # the denied transaction has expired, it is not found when reread after the failed rotation
+        with self._stale_continuation(snapshot):
+            response = self.client.post(continue_response["uri"], json={}, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 401
+        assert response.json()["error"]["code"] == "invalid_continuation"
+
+    def test_token_management_of_expired_transaction_is_not_found(self: Self) -> None:
+        response = self.client.post(
+            "/transaction", json={"access_token": {"flags": ["bearer"]}, "client": {"key": {"proof": "test"}}}
+        )
+        assert response.status_code == 200
+        manage = response.json()["access_token"]["manage"]
+        mgmt_token = manage["access_token"]["value"]
+        doc = self.transaction_states.find_one({})
+        assert doc is not None
+        assert doc["flow_state"] == FlowState.FINALIZED.value
+        self._expire_transaction(doc["transaction_id"])
+
+        response = self.client.delete(manage["uri"], headers={"Authorization": f"GNAP {mgmt_token}"})
+        assert response.status_code == 404
+        assert response.json()["error"]["description"] == "token not found"
+        # left for the TTL monitor
+        assert self.transaction_states.count_documents({}) == 1
+
+    def test_redirect_of_expired_transaction_is_not_found(self: Self) -> None:
+        transaction_id, _ = self._start_stale_write_transaction()
+        self._expire_transaction(transaction_id)
+        before = self._get_transaction_doc(transaction_id)
+
+        response = self.client.get(f"/interaction/redirect/{transaction_id}", follow_redirects=False)
+        assert response.status_code == 404
+        assert self._get_transaction_doc(transaction_id) == before
+
+    def test_redirect_of_expired_started_transaction_is_not_found(self: Self) -> None:
+        transaction_id, _ = self._start_stale_write_transaction()
+        # the bound browser comes back after the transaction expired
+        self._authenticated_consent_page(transaction_id)
+        self._expire_transaction(transaction_id)
+
+        response = self.client.get(f"/interaction/redirect/{transaction_id}", follow_redirects=False)
+        assert response.status_code == 404
+
+    def test_redirect_of_decided_transaction_is_rejected(self: Self) -> None:
+        for decision, flow_state in (("approve", FlowState.APPROVED), ("deny", FlowState.DENIED)):
+            with self.subTest(decision=decision):
+                transaction_id, _ = self._start_stale_write_transaction()
+                csrf_token = self._authenticated_consent_page(transaction_id)
+                response = self.client.post(
+                    f"/interaction/consent/{transaction_id}", data={"csrf_token": csrf_token, "decision": decision}
+                )
+                assert response.status_code == 200
+                assert self._get_transaction_doc(transaction_id)["flow_state"] == flow_state.value
+
+                # also the bound browser
+                response = self.client.get(f"/interaction/redirect/{transaction_id}", follow_redirects=False)
+                assert response.status_code == 400
+                assert response.json()["detail"] == "transaction is in the wrong state"
+
+    def _start_user_code_transaction(self: Self) -> tuple[str, str]:
+        """start a transaction with a user code, returns (transaction_id, user_code)"""
+        transaction_id, grant_response = self._start_stale_write_transaction(start=["redirect", "user_code"])
+        return transaction_id, grant_response["interact"]["user_code"]
+
+    def test_user_code_of_expired_transaction_is_not_found(self: Self) -> None:
+        transaction_id, user_code = self._start_user_code_transaction()
+        self._expire_transaction(transaction_id)
+        before = self._get_transaction_doc(transaction_id)
+
+        response = self.client.post("/interaction/code", data={"user_code": user_code}, follow_redirects=False)
+        assert response.status_code == 404
+        assert response.json()["detail"] == "transaction not found"
+        assert self._get_transaction_doc(transaction_id) == before
+
+    def test_user_code_of_unusable_transaction_is_not_found(self: Self) -> None:
+        """
+        a user code left on a started or decided transaction (e.g. stored by an older version) is answered as an
+        unknown code
+        """
+        cases: dict[str, dict[str, Any]] = {
+            "started": {"interaction_session_id": "other-browser"},
+            "approved": {"flow_state": FlowState.APPROVED.value},
+            "denied": {"flow_state": FlowState.DENIED.value},
+            "finalized": {"flow_state": FlowState.FINALIZED.value},
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                transaction_id, user_code = self._start_user_code_transaction()
+                self.transaction_states.update_one({"transaction_id": transaction_id}, {"$set": fields})
+
+                response = self.client.post("/interaction/code", data={"user_code": user_code}, follow_redirects=False)
+                assert response.status_code == 404
+                assert response.json()["detail"] == "transaction not found"
+                assert self._get_transaction_doc(transaction_id)["user_code"] == user_code
+
+    def test_user_code_of_pending_transaction(self: Self) -> None:
+        transaction_id, user_code = self._start_user_code_transaction()
+        response = self.client.post("/interaction/code", data={"user_code": user_code.upper()}, follow_redirects=False)
+        assert response.status_code == 303
+        assert response.headers["location"] == f"http://testserver/interaction/redirect/{transaction_id}"
 
     def test_consent_sets_expiry_from_now(self: Self) -> None:
         transaction_id, _ = self._start_stale_write_transaction()
