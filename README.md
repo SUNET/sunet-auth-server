@@ -320,9 +320,13 @@ clients are counted per /64. If MongoDB is unavailable the limiter fails open an
 The client IP is taken from `X-Forwarded-For`, counted from the right: `user_code_client_ip_hops` is the number of
 trusted proxy hops that append to the header. `1` (default) uses the last value, the address the outer haproxy saw. Use
 `2` if the inner haproxy also has `option forwardfor`, and `0` to ignore the header and use the socket peer. Note
-that with the default `forwarded_allow_ips='*'` the socket peer is not the real peer: uvicorn replaces it with the
-left-most, client controlled `X-Forwarded-For` value. `0` is only safe if `forwarded_allow_ips` lists the proxy addresses
-or the app is not behind a proxy.
+that `0` only gives the real socket peer if uvicorn's proxy header processing is disabled. uvicorn replaces
+`request.client.host` with the left-most, client controlled `X-Forwarded-For` value for every request from an address in
+`forwarded_allow_ips`: with the default `'*'` that is every sender, and with a list of proxy addresses it is every request
+through those proxies. Listing the proxies therefore does not make `0` safe, and a forged header then picks a fresh
+limiter key for each request. Use `0` only with proxy header processing turned off (`--no-proxy-headers` for uvicorn; with
+gunicorn set `forwarded_allow_ips` to an address no sender has), which also means the app sees the proxy address as the
+client when it is behind one. Behind a proxy use `user_code_client_ip_hops` of `1` or more instead.
 
 - If the app is reachable without the proxy, the header is attacker controlled and the limit can be evaded.
 - A wrong `user_code_client_ip_hops` makes every client share the proxy address, which locks everyone out
