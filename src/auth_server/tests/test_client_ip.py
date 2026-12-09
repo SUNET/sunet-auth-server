@@ -19,8 +19,11 @@ def _request(xff: list[str] | None = None, peer: str | None = "192.0.2.99") -> R
 
 class TestClientIP(TestCase):
     def setUp(self: Self) -> None:
-        client_ip_module._last_chain_warning = None
-        client_ip_module._warned_private = False
+        # patch.object restores the module state after each test
+        for name, value in (("_last_chain_warning", None), ("_warned_private", False)):
+            patcher = patch.object(client_ip_module, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_one_hop_uses_last_value(self: Self) -> None:
         assert client_ip(_request(["4.4.4.4, 8.8.8.8"]), hops=1) == "8.8.8.8"
@@ -60,8 +63,10 @@ class TestClientIP(TestCase):
     def test_short_chain_never_uses_spoofed_left_value(self: Self) -> None:
         with self.assertLogs("auth_server.client_ip", level="WARNING"):
             assert client_ip(_request(["8.8.8.8"]), hops=2) == "8.8.8.8"
-        client_ip_module._last_chain_warning = None
-        with self.assertLogs("auth_server.client_ip", level="WARNING"):
+        with (
+            patch.object(client_ip_module, "_last_chain_warning", None),
+            self.assertLogs("auth_server.client_ip", level="WARNING"),
+        ):
             # hops 3 but the client sent one value: the right-most is the only candidate, never the left-most
             assert client_ip(_request(["1.1.1.1, 8.8.8.8"]), hops=3) == "8.8.8.8"
 
@@ -81,8 +86,10 @@ class TestClientIP(TestCase):
             client_ip(_request(["8.8.8.8"]), hops=2)
             client_ip(_request(["8.8.8.8"]), hops=2)
         assert len(logs.output) == 1
-        client_ip_module._last_chain_warning = monotonic() - 61
-        with self.assertLogs("auth_server.client_ip", level="WARNING") as logs:
+        with (
+            patch.object(client_ip_module, "_last_chain_warning", monotonic() - 61),
+            self.assertLogs("auth_server.client_ip", level="WARNING") as logs,
+        ):
             client_ip(_request(["8.8.8.8"]), hops=2)
         assert len(logs.output) == 1
 

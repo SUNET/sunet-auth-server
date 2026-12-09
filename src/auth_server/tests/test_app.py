@@ -2181,8 +2181,8 @@ class TestAuthServer(TestCase):
         self._interaction_config()
         user_code = self._new_user_code()
         for error in (AutoReconnect("down"), RuntimeError("index setup failed")):
-            interaction._last_attempt_db_error_log = None
             with (
+                patch.object(interaction, "_last_attempt_db_error_log", None),
                 patch("auth_server.db.user_code_attempts.UserCodeAttemptDB.reserve", AsyncMock(side_effect=error)),
                 patch("auth_server.db.user_code_attempts.UserCodeAttemptDB.release", AsyncMock(side_effect=error)),
             ):
