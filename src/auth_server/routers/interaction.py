@@ -17,7 +17,7 @@ from auth_server.config import load_config
 from auth_server.context import ContextRequest, ContextRequestRoute
 from auth_server.db.client import MultipleDocumentsReturned
 from auth_server.db.transaction_state import FlowState, TransactionState, get_transaction_state_db
-from auth_server.db.user_code_attempts import get_user_code_attempt_db, retry_after_seconds
+from auth_server.db.user_code_attempts import Reservation, get_user_code_attempt_db, retry_after_seconds
 from auth_server.models.gnap import Client, FinishInteractionMethod, HashMethod
 from auth_server.templating import templates
 from auth_server.utils import get_hex_uuid4, get_interaction_hash, push_interaction_finish
@@ -440,22 +440,23 @@ def _log_attempt_db_error(e: Exception) -> None:
     logger.error(f"user code attempt limiting is not working, continuing without it: {e!r}")
 
 
-async def _reserve_user_code_attempt(ip: str) -> None:
+async def _reserve_user_code_attempt(ip: str) -> Reservation | None:
     """
     Reserve an attempt before the code is looked up, so parallel guesses can not all pass a check before being counted.
-    Raise 429 if too many attempts have been made from ip. Fails open if the attempt store is unavailable.
+    Raise 429 if too many attempts have been made from ip. Fails open (returns None) if the attempt store is
+    unavailable.
     """
     config = load_config()
     try:
         attempt_db = await get_user_code_attempt_db()
         if attempt_db is None:
-            return
+            return None
         reservation = await attempt_db.reserve(
             ip, max_failures=config.user_code_max_failures_per_ip, window=config.user_code_failure_window
         )
     except Exception as e:  # the limiter must never break the endpoint, ensure_indexes raises RuntimeError
         _log_attempt_db_error(e)
-        return
+        return None
     if reservation.retry_after is not None:
         # blocked attempts are not counted and the code is not looked up
         raise HTTPException(
@@ -465,14 +466,17 @@ async def _reserve_user_code_attempt(ip: str) -> None:
         )
     if reservation.attempts == config.user_code_max_failures_per_ip:
         logger.warning(f"blocking user code attempts from {ip}: {reservation.attempts} attempts")
+    return reservation
 
 
-async def _release_user_code_attempt(ip: str) -> None:
+async def _release_user_code_attempt(ip: str, reservation: Reservation | None) -> None:
     """Give back a reserved attempt that was no guess. Fails open if the attempt store is unavailable."""
+    if reservation is None:
+        return
     try:
         attempt_db = await get_user_code_attempt_db()
         if attempt_db is not None:
-            await attempt_db.release(ip)
+            await attempt_db.release(ip, reservation)
     except Exception as e:
         _log_attempt_db_error(e)
 
@@ -506,8 +510,7 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
         # TODO: show error in template
         return templates.TemplateResponse(request=request, name="user_code.jinja2", context={"request": request})
 
-    if ip is not None:
-        await _reserve_user_code_attempt(ip)
+    reservation = await _reserve_user_code_attempt(ip) if ip is not None else None
 
     try:
         transaction_state = await transaction_db.get_state_by_user_code(user_code)
@@ -523,13 +526,13 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
         # the code matched a real transaction, so this was no guess
         logger.info(f"user code of transaction {transaction_state.transaction_id} is no longer usable")
         if ip is not None:
-            await _release_user_code_attempt(ip)
+            await _release_user_code_attempt(ip, reservation)
         raise HTTPException(status_code=404, detail="transaction not found")
     if transaction_state is None:
         raise HTTPException(status_code=404, detail="transaction not found")
 
     if ip is not None:
-        await _release_user_code_attempt(ip)
+        await _release_user_code_attempt(ip, reservation)
 
     # now that we have found the transaction state use the redirect endpoint to continue the user authentication
     redirect_url = request.url_for("redirect", transaction_id=transaction_state.transaction_id)

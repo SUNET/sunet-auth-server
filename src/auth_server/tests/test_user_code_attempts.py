@@ -73,23 +73,34 @@ class TestUserCodeAttemptDB(IsolatedAsyncioTestCase):
 
     async def test_release_decrements(self: Self) -> None:
         for _ in range(3):
-            await self.db.reserve("a", 5, WINDOW)
-        await self.db.release("a")
+            reservation = await self.db.reserve("a", 5, WINDOW)
+        await self.db.release("a", reservation)
         assert (await self.db._coll.find_one({"_id": "a"}))["count"] == 2  # type: ignore[index]
 
     async def test_release_does_not_go_below_zero_or_create(self: Self) -> None:
-        await self.db.release("nobody")
+        reservation = await self.db.reserve("a", 5, WINDOW)
+        await self.db.release("nobody", reservation)
         assert await self.db._coll.find_one({"_id": "nobody"}) is None
-        await self.db.reserve("a", 5, WINDOW)
-        await self.db.release("a")
-        await self.db.release("a")
+        await self.db.release("a", reservation)
+        await self.db.release("a", reservation)
         assert (await self.db._coll.find_one({"_id": "a"}))["count"] == 0  # type: ignore[index]
 
     async def test_release_ignores_expired_window(self: Self) -> None:
-        await self.db.reserve("a", 5, WINDOW)
+        reservation = await self.db.reserve("a", 5, WINDOW)
         self._move_clock(WINDOW + timedelta(seconds=1))
-        await self.db.release("a")
+        await self.db.release("a", reservation)
         assert (await self.db._coll.find_one({"_id": "a"}))["count"] == 1  # type: ignore[index]
+
+    async def test_release_ignores_a_new_window(self: Self) -> None:
+        old = await self.db.reserve("a", 5, WINDOW)
+        self._move_clock(WINDOW + timedelta(seconds=1))
+        # another request starts a new window before the slow request of the old window is released
+        new = await self.db.reserve("a", 5, WINDOW)
+        assert new.window != old.window
+        await self.db.release("a", old)
+        assert (await self.db._coll.find_one({"_id": "a"}))["count"] == 1  # type: ignore[index]
+        await self.db.release("a", new)
+        assert (await self.db._coll.find_one({"_id": "a"}))["count"] == 0  # type: ignore[index]
 
     async def test_ttl_index_created(self: Self) -> None:
         info = await self.db._coll.index_information()
@@ -103,7 +114,7 @@ class TestUserCodeAttemptDB(IsolatedAsyncioTestCase):
         assert (await db.reserve("a", 5, WINDOW)).attempts == 1
 
     async def test_duplicate_key_race_is_retried_once(self: Self) -> None:
-        update = AsyncMock(side_effect=[DuplicateKeyError("E11000"), {"count": 1}])
+        update = AsyncMock(side_effect=[DuplicateKeyError("E11000"), {"count": 1, "expires_at": utc_now()}])
         with patch.object(self.db._coll, "find_one_and_update", update):
             assert (await self.db.reserve("a", 5, WINDOW)).attempts == 1
         assert update.await_count == 2

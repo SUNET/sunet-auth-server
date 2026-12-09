@@ -29,6 +29,7 @@ def _ms(dt: datetime) -> datetime:
 class Reservation(NamedTuple):
     attempts: int
     retry_after: timedelta | None  # set if the client is blocked, and then nothing was counted
+    window: datetime  # the end of the window that was reserved in, identifies the window for release()
 
 
 class UserCodeAttemptDB(BaseDB):
@@ -67,21 +68,31 @@ class UserCodeAttemptDB(BaseDB):
                 doc = await self._coll.find_one_and_update(
                     query, update, upsert=True, return_document=ReturnDocument.AFTER
                 )
-                return Reservation(attempts=int(doc["count"]), retry_after=None)
+                return Reservation(attempts=int(doc["count"]), retry_after=None, window=doc["expires_at"])
             except DuplicateKeyError:
                 # either the document exists and is blocked, or two concurrent upserts of a new document raced
                 existing = await self._coll.find_one({"_id": ip})
                 if existing is not None and existing["expires_at"] > now and existing["count"] >= max_failures:
-                    return Reservation(attempts=int(existing["count"]), retry_after=existing["expires_at"] - now)
+                    return Reservation(
+                        attempts=int(existing["count"]),
+                        retry_after=existing["expires_at"] - now,
+                        window=existing["expires_at"],
+                    )
                 if attempt:
                     raise
         raise AssertionError("unreachable")  # pragma: no cover
 
-    async def release(self: Self, ip: str) -> None:
-        """Give back a reservation, if the window is still open"""
+    async def release(self: Self, ip: str, reservation: Reservation) -> None:
+        """
+        Give back a reservation, if the window it was made in is still the current one.
+
+        The window is matched exactly, so that a reservation from an ended window can not take back an attempt
+        that was counted in a new window.
+        """
         now = _ms(utc_now())
         await self._coll.update_one(
-            {"_id": ip, "expires_at": {"$gt": now}, "count": {"$gt": 0}}, {"$inc": {"count": -1}}
+            {"_id": ip, "expires_at": {"$eq": reservation.window, "$gt": now}, "count": {"$gt": 0}},
+            {"$inc": {"count": -1}},
         )
 
 
