@@ -2191,6 +2191,21 @@ class TestAuthServer(TestCase):
                 assert "doesnotexist" not in logs.output[0]
                 assert self._post_user_code(user_code).status_code == 303
 
+    def test_user_code_failed_reservation_is_not_released(self: Self) -> None:
+        # if the reservation failed nothing was counted, so a store that recovers during the lookup must not give
+        # back an attempt that belongs to another request
+        self._interaction_config()
+        user_code = self._new_user_code()
+        release = AsyncMock()
+        with (
+            patch(
+                "auth_server.db.user_code_attempts.UserCodeAttemptDB.reserve", AsyncMock(side_effect=AutoReconnect("x"))
+            ),
+            patch("auth_server.db.user_code_attempts.UserCodeAttemptDB.release", release),
+        ):
+            assert self._post_user_code(user_code).status_code == 303
+        release.assert_not_awaited()
+
     def test_user_code_config_validation(self: Self) -> None:
         for bad in (
             {"user_code_max_failures_per_ip": 0},
