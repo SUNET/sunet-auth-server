@@ -129,8 +129,8 @@ async def check_jwsd_proof(
     payload_hash = hash_with(SHA256(), request.context.detached_jws_body.encode())
     try:
         decoded_client_hash = base64url_decode(client_payload_hash)
-    except ValueError as e:
-        logger.error(f"invalid payload hash encoding: {e}")
+    except ValueError:
+        logger.exception("invalid payload hash encoding")
         raise GNAPErrorException(
             status_code=400, error_code=ErrorCode.INVALID_CLIENT, description="invalid format for detached jws"
         )
