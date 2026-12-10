@@ -31,6 +31,7 @@ interaction_router = APIRouter(route_class=ContextRequestRoute, prefix="/interac
 INTERACTION_SESSION_COOKIE_PREFIX = "interaction_session_"
 USER_CODE_CSRF_COOKIE = "user_code_csrf"
 USER_CODE_CSRF_MAX_AGE = 3600  # seconds
+USER_CODE_CSRF_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")  # secrets.token_urlsafe(32)
 MAX_CLIENT_NAME_LENGTH = 100
 MAX_CLIENT_URI_LENGTH = 2048
 
@@ -445,8 +446,16 @@ def _user_code_form(request: ContextRequest, csrf_token: str, set_cookie: bool =
 
 
 @interaction_router.get("/code")
-async def user_code_input(request: ContextRequest) -> Response:
-    return _user_code_form(request, csrf_token=secrets.token_urlsafe(32), set_cookie=True)
+async def user_code_input(
+    request: ContextRequest, csrf_cookie: str | None = Cookie(None, alias=USER_CODE_CSRF_COOKIE)
+) -> Response:
+    # the cookie is shared by all tabs of a browser, a new token would break the forms already open in other tabs.
+    # Setting the cookie again extends its lifetime.
+    if csrf_cookie is not None and USER_CODE_CSRF_TOKEN_PATTERN.fullmatch(csrf_cookie):
+        csrf_token = csrf_cookie
+    else:
+        csrf_token = secrets.token_urlsafe(32)
+    return _user_code_form(request, csrf_token=csrf_token, set_cookie=True)
 
 
 ATTEMPT_DB_ERROR_LOG_INTERVAL = 60.0  # seconds between logged errors of the failed attempt store

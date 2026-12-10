@@ -2078,7 +2078,27 @@ class TestAuthServer(TestCase):
         assert "httponly" in set_cookie
         assert "samesite=lax" in set_cookie
         assert "path=/interaction" in set_cookie
-        assert token != self._csrf_token(self.client.get("/interaction/code"))
+        # the token is kept, so forms in other tabs stay valid
+        assert token == self._csrf_token(self.client.get("/interaction/code"))
+        # without the cookie, or with a value we did not create, a new token is issued
+        self.client.cookies.clear()
+        new_token = self._csrf_token(self.client.get("/interaction/code"))
+        assert new_token != token
+        self.client.cookies.clear()
+        self.client.cookies.set("user_code_csrf", "not-our-token")
+        assert self._csrf_token(self.client.get("/interaction/code")) != "not-our-token"
+
+    def test_user_code_form_still_works_after_opening_another_tab(self: Self) -> None:
+        self._interaction_config()
+        user_code = self._new_user_code()
+        first_tab_token = self._csrf_token(self.client.get("/interaction/code"))
+        self.client.get("/interaction/code")  # second tab
+        response = self.client.post(
+            "/interaction/code",
+            data={"user_code": user_code, "csrf_token": first_tab_token},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
 
     def test_user_code_invalid_csrf_is_not_counted_or_looked_up(self: Self) -> None:
         self._interaction_config()
