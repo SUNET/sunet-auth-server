@@ -136,7 +136,6 @@ class JOSEPreparer:
         body_str = body.decode("utf-8")
 
         # deserialize jws and replace body with the resulting json
-        logger.debug(f"JWS body: {body_str}")
         jwstoken = jws.JWS()
         try:
             jwstoken.deserialize(body_str)
@@ -151,7 +150,6 @@ class JOSEPreparer:
                 headers={"Cache-Control": "no-store"},
             )
         logger.info("JWS token deserialized")
-        logger.debug(f"JWS: {jwstoken.objects}")
 
         # add jws to context request to be verified later
         set_context(scope, data={"jws_obj": jwstoken})
@@ -198,7 +196,6 @@ class JOSEPreparer:
         body_str = body.decode("utf-8")
 
         # add original body to context for later use
-        logger.debug(f"detached JWS body: {body_str}")
         set_context(scope, data={"detached_jws_body": body_str})
         logger.info("added detached JWS original body to request state")
         return None

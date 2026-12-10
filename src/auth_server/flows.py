@@ -184,15 +184,21 @@ class BaseAuthFlow(ABC):
         assert isinstance(self.state.grant_request.client, Client)
         assert isinstance(self.state.grant_request.client.key, Key)
         # check the client authentication for the continuation request against the same key used for the grant request
-        self.state.proof_ok = await self.check_proof(
-            gnap_key=self.state.grant_request.client.key, gnap_request=continue_request, access_token=access_token
-        )
+        try:
+            self.state.proof_ok = await self.check_proof(
+                gnap_key=self.state.grant_request.client.key, gnap_request=continue_request, access_token=access_token
+            )
+        except NextFlowException as e:
+            # there is no next flow when continuing, a missing proof is a failed client authentication
+            raise StopTransactionException(
+                status_code=e.status_code, detail=e.detail, error_code=ErrorCode.INVALID_CLIENT
+            )
         if not self.state.proof_ok:
             logger.error("could not validate proof of key possession in continue request, aborting")
             raise StopTransactionException(
                 status_code=401,
                 detail="could not validate proof of key possession",
-                error_code=ErrorCode.INVALID_CONTINUATION,
+                error_code=ErrorCode.INVALID_CLIENT,
             )
 
     async def continue_transaction(self: Self, continue_request: ContinueRequest | None) -> GrantResponse | None:

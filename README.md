@@ -691,6 +691,52 @@ binding is only as trustworthy as the proxy that sets it.
 - A resource server enforcing the `mtls` binding must compare `cnf["x5t#S256"]` with the certificate from its own TLS
   handshake. If the resource server also reads the certificate from a forwarded header, the same stripping rules apply.
 
+## Upgrading: breaking changes for deployed clients
+
+Clients written against an earlier release need to handle the following changes.
+
+### Error response format
+
+The GNAP endpoints return RFC 9635 3.6 error objects. The body `{"detail": "..."}` is now:
+
+```json
+{"error": {"code": "invalid_continuation", "description": "permission denied"}}
+```
+
+A request that fails validation (malformed or missing fields) now gets `400` with the code `invalid_request`, it used
+to get `422`.
+
+### The continuation access token rotates on every poll
+
+A `POST` to the continuation URI while the grant is still pending returns a new token in
+`continue.access_token.value`. The client must use the token from the latest response in its next request. A token that
+has already been used is rejected with `401` `invalid_continuation` (`404` `invalid_continuation` when posting to
+`/continue` without a continuation reference).
+
+### The `bearer` flag decides the type of access token
+
+A grant request without the `bearer` access token flag gets a key-bound token, earlier releases issued a bearer token
+for it. Clients that present the token without a key proof have to add `"flags": ["bearer"]` to the access token
+request. See [Key-bound access tokens](#key-bound-access-tokens).
+
+### Error code of failed key proofs
+
+A continuation or token management request with a missing or invalid key proof now gets the error code
+`invalid_client` (RFC 9635 3.6). The HTTP status codes are unchanged. Errors about the access token itself (missing,
+wrong or no longer usable) keep their codes.
+
+| Failed key proof | Before | After |
+| ---------------- | ------ | ----- |
+| `POST /continue` | `invalid_continuation`, or `invalid_request` for a missing proof on an approved grant | `invalid_client` |
+| `DELETE /continue` | `invalid_continuation` | `invalid_client` |
+| `DELETE /token/{ref}` | `invalid_request` | `invalid_client` |
+
+The `GNAP` scheme of the `Authorization` header is accepted in any case. With the `httpsig` proof the signature covers
+the header exactly as sent, so a proxy that changes its case or spacing breaks the proof.
+
+A proof that is rejected while its signature is verified (for example a bad signature) already returned
+`invalid_client`.
+
 ## Known Limitations
 
 The following GNAP features are not yet implemented:

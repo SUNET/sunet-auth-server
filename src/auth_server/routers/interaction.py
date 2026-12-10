@@ -142,7 +142,8 @@ def _interaction_session_matches(request: ContextRequest, transaction_state: Tra
     interaction_session_id = request.cookies.get(_interaction_session_cookie_name(transaction_state.transaction_id))
     if interaction_session_id is None or transaction_state.interaction_session_id is None:
         return False
-    return compare_digest(interaction_session_id, transaction_state.interaction_session_id)
+    # compare_digest raises TypeError for non-ASCII str
+    return compare_digest(interaction_session_id.encode(), transaction_state.interaction_session_id.encode())
 
 
 @interaction_router.post(
@@ -195,7 +196,7 @@ async def consent(
         raise HTTPException(status_code=403, detail="the interaction was started in another browser")
 
     if transaction_state.interaction_csrf_token is None or not compare_digest(
-        csrf_token, transaction_state.interaction_csrf_token
+        csrf_token.encode(), transaction_state.interaction_csrf_token.encode()
     ):
         logger.error("csrf token mismatch in consent request")
         raise HTTPException(status_code=403, detail="consent could not be verified")

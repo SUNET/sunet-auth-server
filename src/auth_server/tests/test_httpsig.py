@@ -1139,6 +1139,28 @@ class TestHttpsig(TestCase):
         headers = self._continue_headers("DELETE", manage["uri"], mgmt_token, None)
         assert self.client.delete(manage["uri"], headers=headers).status_code == 204
 
+    def test_lowercase_authorization_scheme(self: Self) -> None:
+        # the signature covers the header as sent, the scheme must not be normalized before verification
+        response = self._post_transaction(self._grant_body(public_jwk(self.key, alg="ES256"), bearer=False))
+        assert response.status_code == 200, response.text
+        manage = response.json()["access_token"]["manage"]
+        authorization = {"Authorization": f"gnap {manage['access_token']['value']}"}
+        headers = self._signed_headers("DELETE", manage["uri"], None, extra_headers=authorization)
+        response = self.client.delete(manage["uri"], headers=headers)
+        assert response.status_code == 204, response.text
+
+        grant = self._interaction_grant()
+        continue_uri = grant["continue"]["uri"]
+        token = grant["continue"]["access_token"]["value"]
+        body = b"{}"
+        headers = self._signed_headers("POST", continue_uri, body, extra_headers={"Authorization": f"gnap {token}"})
+        response = self.client.post(continue_uri, content=body, headers=headers)
+        assert response.status_code == 200, response.text
+        token = response.json()["continue"]["access_token"]["value"]
+        headers = self._signed_headers("DELETE", continue_uri, None, extra_headers={"Authorization": f"gnap {token}"})
+        response = self.client.delete(continue_uri, headers=headers)
+        assert response.status_code == 204, response.text
+
     def test_delete_token(self: Self) -> None:
         body = self._grant_body(public_jwk(self.key, alg="ES256"))
         response = self._post_transaction(body)
