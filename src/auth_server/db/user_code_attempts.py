@@ -20,6 +20,9 @@ INDEXES: dict[str, dict[str, Any]] = {
     "auto-discard-expires-at": {"key": [("expires_at", 1)], "expireAfterSeconds": 0},
 }
 
+RESERVE_ATTEMPTS = 5
+CONTENTION_RETRY_AFTER = timedelta(seconds=1)
+
 
 def _ms(dt: datetime) -> datetime:
     """Truncate to the millisecond precision MongoDB stores"""
@@ -63,14 +66,14 @@ class UserCodeAttemptDB(BaseDB):
             }
         ]
         query = {"_id": ip, "$or": [{"expires_at": {"$lte": now}}, {"count": {"$lt": max_failures}}]}
-        for attempt in range(2):
+        for _ in range(RESERVE_ATTEMPTS):
             try:
                 doc = await self._coll.find_one_and_update(
                     query, update, upsert=True, return_document=ReturnDocument.AFTER
                 )
                 return Reservation(attempts=int(doc["count"]), retry_after=None, window=doc["expires_at"])
             except DuplicateKeyError:
-                # either the document exists and is blocked, or two concurrent upserts of a new document raced
+                # either the document exists and is blocked, or the upsert raced with another reservation or release
                 existing = await self._coll.find_one({"_id": ip})
                 if existing is not None and existing["expires_at"] > now and existing["count"] >= max_failures:
                     return Reservation(
@@ -78,9 +81,10 @@ class UserCodeAttemptDB(BaseDB):
                         retry_after=existing["expires_at"] - now,
                         window=existing["expires_at"],
                     )
-                if attempt:
-                    raise
-        raise AssertionError("unreachable")  # pragma: no cover
+        # Only heavy parallel use of one key gets here: the counter was full at every upsert but had a free slot at
+        # every read. The store works, so answer as blocked. Raising would make the caller fail open.
+        logger.warning("could not reserve a user code attempt due to contention, treating the client as blocked")
+        return Reservation(attempts=max_failures, retry_after=CONTENTION_RETRY_AFTER, window=now)
 
     async def release(self: Self, ip: str, reservation: Reservation) -> None:
         """

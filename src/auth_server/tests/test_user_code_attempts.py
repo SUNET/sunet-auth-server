@@ -119,12 +119,30 @@ class TestUserCodeAttemptDB(IsolatedAsyncioTestCase):
             assert (await self.db.reserve("a", 5, WINDOW)).attempts == 1
         assert update.await_count == 2
 
-    async def test_second_duplicate_key_is_raised(self: Self) -> None:
-        with (
-            patch.object(self.db._coll, "find_one_and_update", AsyncMock(side_effect=DuplicateKeyError("E11000"))),
-            self.assertRaises(DuplicateKeyError),
-        ):
-            await self.db.reserve("a", 5, WINDOW)
+    async def test_exhausted_retries_are_blocked_not_raised(self: Self) -> None:
+        # raising would make the router fail open and let an uncounted guess through
+        update = AsyncMock(side_effect=DuplicateKeyError("E11000"))
+        with patch.object(self.db._coll, "find_one_and_update", update):
+            reservation = await self.db.reserve("a", 5, WINDOW)
+        assert reservation.retry_after is not None
+        assert update.await_count == 5
+
+    async def test_concurrent_reservations_and_releases(self: Self) -> None:
+        async def reserve_and_release() -> None:
+            reservation = await self.db.reserve("a", 3, WINDOW)
+            if reservation.retry_after is None:
+                await self.db.release("a", reservation)
+
+        async def reserve_and_keep() -> bool:
+            return (await self.db.reserve("a", 3, WINDOW)).retry_after is None
+
+        results = await asyncio.gather(
+            *[reserve_and_release() for _ in range(30)], *[reserve_and_keep() for _ in range(30)]
+        )
+        # nothing raised, and never more than the limit of attempts were kept
+        kept = sum(1 for result in results if result is True)
+        assert kept <= 3
+        assert (await self.db._coll.find_one({"_id": "a"}))["count"] == kept  # type: ignore[index]
 
     def test_retry_after_rounds_up(self: Self) -> None:
         assert retry_after_seconds(timedelta(seconds=0.2)) == 1
