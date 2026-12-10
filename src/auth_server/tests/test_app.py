@@ -1798,6 +1798,30 @@ class TestAuthServer(TestCase):
         assert response.status_code == 403
         assert response.json()["error"]["code"] == "user_denied"
 
+    def test_tokens_are_not_logged(self: Self) -> None:
+        self.config["auth_flows"] = json.dumps(["TestFlow"])
+        self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")
+        self.config["saml2_discovery_service_url"] = "https://disco.example.com/ds/"
+        self._update_app_config(config=self.config)
+        grant_request = {"access_token": {"flags": ["bearer"]}, "client": {"key": {"proof": "test"}}}
+
+        with self.assertLogs("auth_server", level="DEBUG") as logs:
+            issued = self.client.post("/transaction", json=grant_request).json()
+            pending = self.client.post("/transaction", json={**grant_request, "interact": {"start": ["redirect"]}})
+            continue_token = pending.json()["continue"]["access_token"]["value"]
+            polled = self.client.post(
+                pending.json()["continue"]["uri"], headers={"Authorization": f"GNAP {continue_token}"}
+            )
+
+        assert polled.status_code == 200
+        secrets_issued = [
+            issued["access_token"]["value"],
+            continue_token,
+            polled.json()["continue"]["access_token"]["value"],
+        ]
+        for secret in secrets_issued:
+            assert not [line for line in logs.output if secret in line]
+
     def test_interaction_consent_rejects_wrong_csrf_token(self: Self) -> None:
         self.config["auth_flows"] = json.dumps(["TestFlow"])
         self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")

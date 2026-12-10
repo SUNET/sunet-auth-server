@@ -118,7 +118,6 @@ async def transaction(
 
         if isinstance(res, GrantResponse):
             logger.info(f"flow {auth_flow_name} returned GrantResponse")
-            logger.debug(res.dict(exclude_none=True))
             return res
 
     raise GNAPErrorException(status_code=401, error_code=ErrorCode.REQUEST_DENIED, description="permission denied")
@@ -352,7 +351,6 @@ async def continue_transaction(
 
     if isinstance(res, GrantResponse):
         logger.info(f"flow {auth_flow_name} returned GrantResponse")
-        logger.debug(res.dict(exclude_none=True))
         return res
 
     raise GNAPErrorException(status_code=401, error_code=ErrorCode.REQUEST_DENIED, description="permission denied")

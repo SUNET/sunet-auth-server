@@ -172,7 +172,6 @@ class BaseAuthFlow(ABC):
             res = await m()
             if isinstance(res, GrantResponse):
                 logger.info(f"step {flow_step} in {self.get_name()} returned GrantResponse")
-                logger.debug(res.dict(exclude_none=True))
                 return res
             logger.debug(f"step {flow_step} done, next step will be called")
         return None
