@@ -347,11 +347,12 @@ fresh key, but all of them share one limit. A header the client padded with extr
 limit.
 
 - If the app is reachable without the proxy, a client can send any single value and pick its own limiter key. Only
-  network rules (or `forwarded_allow_ips` listing only the proxy) prevent that.
+  network rules that allow nothing but the proxy to reach the app prevent that. `forwarded_allow_ips` does not help, as
+  the app reads the header itself.
 - A wrong `user_code_client_ip_hops`, or a proxy that does not overwrite the header, puts every client in the shared
   `unknown` key, which locks everyone out together after a few failures. Check the error log. A wrong value that still
   parses and is a proxy address is also shared: the server logs a warning containing `check user_code_client_ip_hops`
-  the first time the address is private or loopback.
+  when the address is private or loopback, at most once an hour per worker.
 
 The window is fixed, so an attacker can get up to twice the limit through around a window boundary. Counters are stored
 in the `user_code_attempts` collection (one document per client address, about 130 bytes with its index entry, written
