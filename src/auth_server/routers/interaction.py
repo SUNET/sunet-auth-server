@@ -2,19 +2,24 @@ __author__ = "lundberg"
 
 import logging
 import re
+import secrets
 import unicodedata
 from collections.abc import Sequence
 from hmac import compare_digest
+from time import monotonic
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from fastapi import APIRouter, BackgroundTasks, Form, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Cookie, Form, HTTPException
 from pydantic import BaseModel, ConfigDict
+from pymongo.errors import PyMongoError
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
+from auth_server.client_ip import client_ip
 from auth_server.config import load_config
 from auth_server.context import ContextRequest, ContextRequestRoute
 from auth_server.db.client import MultipleDocumentsReturned
 from auth_server.db.transaction_state import FlowState, TransactionState, get_transaction_state_db
+from auth_server.db.user_code_attempts import Reservation, get_user_code_attempt_db, retry_after_seconds
 from auth_server.models.gnap import Client, FinishInteractionMethod, HashMethod
 from auth_server.templating import templates
 from auth_server.utils import get_hex_uuid4, get_interaction_hash, push_interaction_finish
@@ -24,6 +29,9 @@ logger = logging.getLogger(__name__)
 interaction_router = APIRouter(route_class=ContextRequestRoute, prefix="/interaction")
 
 INTERACTION_SESSION_COOKIE_PREFIX = "interaction_session_"
+USER_CODE_CSRF_COOKIE = "user_code_csrf"
+USER_CODE_CSRF_MAX_AGE = 3600  # seconds
+USER_CODE_CSRF_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")  # secrets.token_urlsafe(32)
 MAX_CLIENT_NAME_LENGTH = 100
 MAX_CLIENT_URI_LENGTH = 2048
 
@@ -419,21 +427,122 @@ def _client_display_summary(
     return ClientDisplaySummary(name=name, uri=uri, uri_host=uri_host, logo_uri=logo_uri)
 
 
+def _user_code_form(request: ContextRequest, csrf_token: str, set_cookie: bool = False) -> Response:
+    response = templates.TemplateResponse(
+        request=request, name="user_code.jinja2", context={"request": request, "csrf_token": csrf_token}
+    )
+    if set_cookie:
+        # the form is posted from a page on this site, so a cross site page can neither read nor send this pair
+        response.set_cookie(
+            key=USER_CODE_CSRF_COOKIE,
+            value=csrf_token,
+            max_age=USER_CODE_CSRF_MAX_AGE,
+            path=f"{load_config().application_root}/interaction",
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https",
+        )
+    return response
+
+
 @interaction_router.get("/code")
-async def user_code_input(request: ContextRequest) -> Response:
-    return templates.TemplateResponse(request=request, name="user_code.jinja2", context={"request": request})
+async def user_code_input(
+    request: ContextRequest, csrf_cookie: str | None = Cookie(None, alias=USER_CODE_CSRF_COOKIE)
+) -> Response:
+    # the cookie is shared by all tabs of a browser, a new token would break the forms already open in other tabs.
+    # Setting the cookie again extends its lifetime.
+    if csrf_cookie is not None and USER_CODE_CSRF_TOKEN_PATTERN.fullmatch(csrf_cookie):
+        csrf_token = csrf_cookie
+    else:
+        csrf_token = secrets.token_urlsafe(32)
+    return _user_code_form(request, csrf_token=csrf_token, set_cookie=True)
 
 
-@interaction_router.post("/code")
-async def user_code_finish(request: ContextRequest, user_code: str | None = Form(...)) -> Response:
+ATTEMPT_DB_ERROR_LOG_INTERVAL = 60.0  # seconds between logged errors of the failed attempt store
+_last_attempt_db_error_log: float | None = None
+
+
+def _log_attempt_db_error(e: Exception) -> None:
+    global _last_attempt_db_error_log  # noqa: PLW0603
+    now = monotonic()
+    if _last_attempt_db_error_log is not None and now - _last_attempt_db_error_log < ATTEMPT_DB_ERROR_LOG_INTERVAL:
+        return
+    _last_attempt_db_error_log = now
+    logger.error(f"user code attempt limiting is not working, continuing without it: {e!r}")
+
+
+async def _reserve_user_code_attempt(ip: str) -> Reservation | None:
+    """
+    Reserve an attempt before the code is looked up, so parallel guesses can not all pass a check before being counted.
+    Raise 429 if too many attempts have been made from ip. Fails open (returns None) if the attempt store is
+    unavailable.
+    """
+    config = load_config()
+    try:
+        attempt_db = await get_user_code_attempt_db()
+        if attempt_db is None:
+            return None
+        reservation = await attempt_db.reserve(
+            ip, max_failures=config.user_code_max_failures_per_ip, window=config.user_code_failure_window
+        )
+    except (PyMongoError, RuntimeError) as e:  # store trouble: ensure_indexes raises RuntimeError. Bugs surface
+        _log_attempt_db_error(e)
+        return None
+    if reservation.retry_after is not None:
+        # blocked attempts are not counted and the code is not looked up
+        raise HTTPException(
+            status_code=429,
+            detail="too many attempts",
+            headers={"Retry-After": str(retry_after_seconds(reservation.retry_after))},
+        )
+    if reservation.attempts == config.user_code_max_failures_per_ip:
+        logger.warning(f"blocking user code attempts from {ip}: {reservation.attempts} attempts")
+    return reservation
+
+
+async def _release_user_code_attempt(ip: str, reservation: Reservation | None) -> None:
+    """Give back a reserved attempt that was no guess. Fails open if the attempt store is unavailable."""
+    if reservation is None:
+        return
+    try:
+        attempt_db = await get_user_code_attempt_db()
+        if attempt_db is not None:
+            await attempt_db.release(ip, reservation)
+    except (PyMongoError, RuntimeError) as e:
+        _log_attempt_db_error(e)
+
+
+@interaction_router.post(
+    "/code",
+    responses={
+        400: {"description": "Interaction not supported"},
+        403: {"description": "Invalid csrf token"},
+        404: {"description": "Transaction not found"},
+        429: {"description": "Too many failed attempts from this client, see the Retry-After header"},
+    },
+)
+async def user_code_finish(
+    request: ContextRequest,
+    user_code: str | None = Form(...),
+    csrf_token: str | None = Form(None),
+    csrf_cookie: str | None = Cookie(None, alias=USER_CODE_CSRF_COOKIE),
+) -> Response:
+    # a cross site page must not be able to spend the budget of a victim, so this is checked before anything is counted
+    if not csrf_token or not csrf_cookie or not compare_digest(csrf_token.encode(), csrf_cookie.encode()):
+        logger.info("invalid csrf token in user code request")
+        raise HTTPException(status_code=403, detail="invalid csrf token")
+
     transaction_db = await get_transaction_state_db()
     if transaction_db is None:
         # if there is no database available no requests should get here
         raise HTTPException(status_code=400, detail="interaction not supported")
 
+    config = load_config()
+    ip = client_ip(request, hops=config.user_code_client_ip_hops) if config.user_code_block_enabled else None
+
     if user_code is None:
         # TODO: show error in template
-        return templates.TemplateResponse(request=request, name="user_code.jinja2", context={"request": request})
+        return _user_code_form(request, csrf_token=csrf_token)
 
     # normalize user code
     # the AS MUST transform the input string remove invalid characters
@@ -441,7 +550,9 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
     user_code = "".join(user_code.split()).lower()
     if not user_code.isalnum():
         # TODO: show error in template
-        return templates.TemplateResponse(request=request, name="user_code.jinja2", context={"request": request})
+        return _user_code_form(request, csrf_token=csrf_token)
+
+    reservation = await _reserve_user_code_attempt(ip) if ip is not None else None
 
     try:
         transaction_state = await transaction_db.get_state_by_user_code(user_code)
@@ -454,10 +565,16 @@ async def user_code_finish(request: ContextRequest, user_code: str | None = Form
     ):
         # the user code is single use and only opens a transaction waiting for its interaction to be started. It is
         # answered as an unknown code, so that the state of the transaction is not revealed.
-        logger.error(f"user code of transaction {transaction_state.transaction_id} is no longer usable")
-        transaction_state = None
+        # the code matched a real transaction, so this was no guess
+        logger.info(f"user code of transaction {transaction_state.transaction_id} is no longer usable")
+        if ip is not None:
+            await _release_user_code_attempt(ip, reservation)
+        raise HTTPException(status_code=404, detail="transaction not found")
     if transaction_state is None:
         raise HTTPException(status_code=404, detail="transaction not found")
+
+    if ip is not None:
+        await _release_user_code_attempt(ip, reservation)
 
     # now that we have found the transaction state use the redirect endpoint to continue the user authentication
     redirect_url = request.url_for("redirect", transaction_id=transaction_state.transaction_id)

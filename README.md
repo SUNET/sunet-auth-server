@@ -92,6 +92,10 @@ The server is configured using environment variables or a YAML configuration fil
 | `MONGO_CONNECT_TIMEOUT` | Connect timeout of the SAML Mongo client | 2 seconds |
 | `MONGO_SOCKET_TIMEOUT` | Socket timeout of the SAML Mongo client | 3 seconds |
 | `KEYSTORE_PATH` | Path to JWKS keystore file | `keystore.jwks` |
+| `USER_CODE_BLOCK_ENABLED` | Block clients (by IP) with too many failed user code attempts, see [User code guessing](#user-code-guessing) | `true` |
+| `USER_CODE_MAX_FAILURES_PER_IP` | Failed user code attempts per client IP and window before the IP is blocked | 30 |
+| `USER_CODE_FAILURE_WINDOW` | Length of the fixed window failures are counted in, and of the block | 10 minutes |
+| `USER_CODE_CLIENT_IP_HOPS` | Exact number of values `X-Forwarded-For` must have (the proxy overwrites it), `0` ignores the header | 1 |
 | `SIGNING_KEY_ID` | Key ID for signing tokens | `default` |
 
 ### Authentication Flows
@@ -289,12 +293,103 @@ rewrites host or port makes the server see another URL than the client signed. E
 `proof_external_base_url` to the public base URL (scheme, host and port only, no credentials, path, query or
 fragment, for example `https://auth.example.com`), which is the recommended option, or run uvicorn/gunicorn with proxy
 headers support (`--proxy-headers --forwarded-allow-ips=<proxy address>`) so the scheme and host are restored.
-Forwarded headers are never read by the auth server itself. The path and query must be the same after the proxy as
-they were for the client.
+The path and query must be the same after the proxy as they were for the client. The auth server reads two forwarded
+headers itself: `X-Forwarded-For`, for [user code guessing](#user-code-guessing), and `Client-Cert`, the client
+certificate for `mtls` proofing (see [mTLS trust boundary](#mtls-trust-boundary)). The proxy must overwrite both and
+never pass on a client supplied value.
 
 If you use `--forwarded-allow-ips`, list only the proxy address. Any address in that list can set the scheme and host
 the server reconstructs, so a broad list (such as `*` or client-routable space) lets a client sign a forged authority
 and the URI binding loses its meaning.
+
+Note that the default `--forwarded-allow-ips='*'` in `docker/start-fastapi.sh` makes uvicorn trust every sender: it
+sets `request.client.host` (and the IP in the gunicorn access log) to the left-most `X-Forwarded-For` value, which a
+client controls. The user code limiter therefore parses the header itself and does not use `request.client.host` while
+the header is present.
+
+### User code guessing
+
+User codes are short, so the app limits attempts on `POST /interaction/code` per client IP. After
+`user_code_max_failures_per_ip` failed attempts (unknown code) within
+`user_code_failure_window` the IP gets `429 Too Many Requests` with a `Retry-After` header until the window ends. An attempt is
+reserved atomically before the code is looked up, so a burst of parallel guesses can not exceed the limit. The
+reservation is given back when the code matches a transaction (a success, or a code that is no longer usable). Blocked
+requests do not look the code up and are not counted, and a successful attempt does not reset the counter. IPv6
+clients are counted per /64. If MongoDB is unavailable the limiter fails open and logs an error (at most once per minute).
+
+The form is protected by a CSRF token (hidden field plus cookie). A request without a matching pair gets `403` before
+the attempt is reserved, so it is never counted and a page on another site can not spend the budget of a visitor.
+
+Trade-off: everyone behind one address (NAT, a campus, or one IPv6 /64) shares one budget, and a typo counts as a
+failure. Size `user_code_max_failures_per_ip` (default 30) for the largest NAT in front of the service.
+
+The client IP is taken from `X-Forwarded-For`, using the overwrite model: the proxy must REPLACE the header with the
+address it saw, so the header has exactly `user_code_client_ip_hops` values and the client is the first one. `1`
+(default) means exactly one value. Use `2` if the inner haproxy also has `option forwardfor` and so appends the address
+of the outer haproxy (the client is still the first value). `0` ignores the header and uses the socket peer. Note
+that `0` only gives the real socket peer if uvicorn's proxy header processing is disabled. uvicorn replaces
+`request.client.host` with the left-most, client controlled `X-Forwarded-For` value for every request from an address in
+`forwarded_allow_ips`: with the default `'*'` that is every sender, and with a list of proxy addresses it is every request
+through those proxies. Listing the proxies therefore does not make `0` safe, and a forged header then picks a fresh
+limiter key for each request. Use `0` only with proxy header processing turned off (`--no-proxy-headers` for uvicorn; with
+gunicorn set `forwarded_allow_ips` to an address no sender has), which also means the app sees the proxy address as the
+client when it is behind one. Behind a proxy use `user_code_client_ip_hops` of `1` or more instead.
+
+The outer haproxy must overwrite the header, and must not use `option forwardfor`, which keeps client supplied lines:
+
+```
+http-request set-header X-Forwarded-For %[src]
+```
+
+A header with another number of values, or a client value that is not an IP address, is counted under one shared key
+`unknown` and logged as an error (at most once per minute, without the header content). Such a request never picks a
+fresh key, but all of them share one limit. A header the client padded with extra values can therefore not evade the
+limit.
+
+- If the app is reachable without the proxy, a client can send any single value and pick its own limiter key. Only
+  network rules that allow nothing but the proxy to reach the app prevent that. `forwarded_allow_ips` does not help, as
+  the app reads the header itself.
+- A wrong `user_code_client_ip_hops`, or a proxy that does not overwrite the header, puts every client in the shared
+  `unknown` key, which locks everyone out together after a few failures. Check the error log. A wrong value that still
+  parses and is a proxy address is also shared: the server logs a warning containing `check user_code_client_ip_hops`
+  when the address is private or loopback, at most once an hour per worker.
+
+The window is fixed, so an attacker can get up to twice the limit through around a window boundary. Counters are stored
+in the `user_code_attempts` collection (one document per client address, about 130 bytes with its index entry, written
+for every request to `POST /interaction/code` that has a valid CSRF token, as the attempt is reserved before the code is
+looked up). The number of documents is bounded by the number of distinct client addresses (IPv6 grouped by /64) within
+one window, as requests with another `X-Forwarded-For` shape share the key `unknown`. A TTL index removes old documents
+but is optional, so that a problem with the index does not stop user code login: the expiry is always checked when
+reading, but without the index the collection is never cleaned. Watch for index errors in the log. The counters are not
+written with `w=majority`, so a replica set failover can reset them. MongoDB 4.2 or newer is required (pipeline
+updates).
+
+The limiter makes one MongoDB write per request, so it is not a defence against floods. Rate limiting in haproxy is
+expected in front of the auth server and keeps floods away from the app and from MongoDB. This example uses the outer
+haproxy, where `src` is the real client address. Check the syntax with `haproxy -c` before use.
+
+```
+backend st_user_code
+    stick-table type ipv6 size 100k expire 10m store http_req_rate(10m),gpc0_rate(10m)
+
+frontend https
+    acl uc_post method POST
+    acl uc_path path /interaction/code
+    http-request track-sc0 src table st_user_code if uc_post uc_path
+    # rate based
+    http-request deny deny_status 429 if uc_post uc_path { sc_http_req_rate(0) gt 100 }
+    # failure based (404 = unknown code)
+    http-request deny deny_status 429 if uc_post uc_path { sc_gpc0_rate(0) ge 30 }
+    http-response sc-inc-gpc0(0) if { sc_tracked(0) } { status 404 }
+```
+
+On the inner haproxy track `req.hdr_ip(x-forwarded-for,-1)` instead of `src`. The outer haproxy overwrites the header,
+so it has a single value, the real client, and the inner haproxy passes it through unchanged. If the inner haproxy
+also has `option forwardfor`, it appends the outer haproxy address and the client is the first of two values: use `-2`.
+
+The failure rule counts every 404 on the route: haproxy can not tell a wrong code from a code that is no longer
+usable, and both are attempts. The app only counts wrong codes, and gives a reserved attempt back for a code that
+matched a transaction that is no longer usable, so the app limit is the more exact one.
 
 ## API Endpoints
 
@@ -385,7 +480,9 @@ Continuing a denied transaction fails with `403` and the GNAP error code `user_d
 
 **GET** / **POST** `/interaction/code`
 
-Show and submit the user code for the `user_code` / `user_code_uri` interaction start modes. A valid code
+Show and submit the user code for the `user_code` / `user_code_uri` interaction start modes. The GET form carries a
+CSRF token in a hidden `csrf_token` field and sets the same token in the `user_code_csrf` cookie. The POST needs
+both (form field `user_code` and `csrf_token`, plus the cookie) or it fails with `403`. A valid code
 redirects to `/interaction/redirect/{transaction_id}`.
 
 ### Health Check
