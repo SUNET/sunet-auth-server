@@ -93,7 +93,7 @@ The server is configured using environment variables or a YAML configuration fil
 | `MONGO_SOCKET_TIMEOUT` | Socket timeout of the SAML Mongo client | 3 seconds |
 | `KEYSTORE_PATH` | Path to JWKS keystore file | `keystore.jwks` |
 | `USER_CODE_BLOCK_ENABLED` | Block clients (by IP) with too many failed user code attempts, see [User code guessing](#user-code-guessing) | `true` |
-| `USER_CODE_MAX_FAILURES_PER_IP` | Failed user code attempts per client IP and window before the IP is blocked | 10 |
+| `USER_CODE_MAX_FAILURES_PER_IP` | Failed user code attempts per client IP and window before the IP is blocked | 30 |
 | `USER_CODE_FAILURE_WINDOW` | Length of the fixed window failures are counted in, and of the block | 10 minutes |
 | `USER_CODE_CLIENT_IP_HOPS` | Exact number of values `X-Forwarded-For` must have (the proxy overwrites it), `0` ignores the header | 1 |
 | `SIGNING_KEY_ID` | Key ID for signing tokens | `default` |
@@ -377,9 +377,9 @@ frontend https
     acl uc_path path /interaction/code
     http-request track-sc0 src table st_user_code if uc_post uc_path
     # rate based
-    http-request deny deny_status 429 if uc_post uc_path { sc_http_req_rate(0) gt 30 }
+    http-request deny deny_status 429 if uc_post uc_path { sc_http_req_rate(0) gt 100 }
     # failure based (404 = unknown code)
-    http-request deny deny_status 429 if uc_post uc_path { sc_gpc0_rate(0) ge 10 }
+    http-request deny deny_status 429 if uc_post uc_path { sc_gpc0_rate(0) ge 30 }
     http-response sc-inc-gpc0(0) if { sc_tracked(0) } { status 404 }
 ```
 
