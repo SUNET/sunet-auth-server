@@ -354,11 +354,18 @@ limit.
   the first time the address is private or loopback.
 
 The window is fixed, so an attacker can get up to twice the limit through around a window boundary. Counters are stored
-in the `user_code_attempts` collection (one document per IP). A TTL index removes old documents but is optional: the
-expiry is always checked when reading. MongoDB 4.2 or newer is required (pipeline updates).
+in the `user_code_attempts` collection (one document per client address, about 130 bytes with its index entry, written
+for every request to `POST /interaction/code` that has a valid CSRF token, as the attempt is reserved before the code is
+looked up). The number of documents is bounded by the number of distinct client addresses (IPv6 grouped by /64) within
+one window, as requests with another `X-Forwarded-For` shape share the key `unknown`. A TTL index removes old documents
+but is optional, so that a problem with the index does not stop user code login: the expiry is always checked when
+reading, but without the index the collection is never cleaned. Watch for index errors in the log. The counters are not
+written with `w=majority`, so a replica set failover can reset them. MongoDB 4.2 or newer is required (pipeline
+updates).
 
-Rate limiting in haproxy is the first layer. This example uses the outer haproxy, where `src` is the real client
-address. Check the syntax with `haproxy -c` before use.
+The limiter makes one MongoDB write per request, so it is not a defence against floods. Rate limiting in haproxy is
+expected in front of the auth server and keeps floods away from the app and from MongoDB. This example uses the outer
+haproxy, where `src` is the real client address. Check the syntax with `haproxy -c` before use.
 
 ```
 backend st_user_code
