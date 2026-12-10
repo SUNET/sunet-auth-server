@@ -9,6 +9,7 @@ __author__ = "lundberg"
 logger = logging.getLogger(__name__)
 
 UNKNOWN_CLIENT = "unknown"
+MAX_NAME_LENGTH = 64
 CHAIN_LOG_INTERVAL = 60.0  # seconds between errors about an X-Forwarded-For header that does not fit the hops
 
 PRIVATE_WARNING_INTERVAL = 3600.0  # seconds between warnings about a private client address
@@ -36,6 +37,17 @@ def _key(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
             return str(address.ipv4_mapped)
         return str(ipaddress.ip_network(f"{address}/64", strict=False))
     return str(address)
+
+
+def _safe_name(name: str) -> str:
+    """
+    A peer that is no IP address (a unix socket, a test client, or a forged value when uvicorn takes the peer from a
+    client controlled header) is only used as key if it is short and plain: the key is stored as a document id and
+    logged, so a long or control character value must not reach either.
+    """
+    if len(name) <= MAX_NAME_LENGTH and name.isascii() and all(c.isalnum() or c in "._-" for c in name):
+        return name
+    return UNKNOWN_CLIENT
 
 
 def _parse(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -85,7 +97,7 @@ def client_ip(request: Request, hops: int) -> str:
     """
     peer = request.client.host if request.client is not None else UNKNOWN_CLIENT
     peer_address = _parse(peer)
-    peer_key = _key(peer_address) if peer_address is not None else peer  # a peer that is no IP is used as is
+    peer_key = _key(peer_address) if peer_address is not None else _safe_name(peer)
     if hops == 0:
         return peer_key
     header = ",".join(request.headers.getlist("x-forwarded-for"))

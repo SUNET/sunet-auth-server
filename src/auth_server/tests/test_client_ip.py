@@ -113,6 +113,12 @@ class TestClientIP(TestCase):
         assert client_ip(_request(peer="testclient"), hops=1) == "testclient"
         assert client_ip(_request(peer=None), hops=0) == "unknown"
 
+    def test_forged_peer_is_not_used_as_key(self: Self) -> None:
+        # with uvicorn taking the peer from a client controlled header a forged peer can be anything
+        for peer in ("\x1b[31mfake-client\x1b[0m", "a" * 5000, "with space", "ünicode"):
+            assert client_ip(_request(peer=peer), hops=0) == "unknown"
+            assert client_ip(_request(None, peer=peer), hops=1) == "unknown"
+
     def test_private_address_warning_logged_once(self: Self) -> None:
         with self.assertLogs("auth_server.client_ip", level="WARNING") as logs:
             client_ip(_request(["10.0.0.1"]), hops=1)

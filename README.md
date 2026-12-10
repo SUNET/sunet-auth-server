@@ -386,6 +386,10 @@ On the inner haproxy track `req.hdr_ip(x-forwarded-for,-1)` instead of `src`. Th
 so it has a single value, the real client, and the inner haproxy passes it through unchanged. If the inner haproxy
 also has `option forwardfor`, it appends the outer haproxy address and the client is the first of two values: use `-2`.
 
+The failure rule counts every 404 on the route: haproxy can not tell a wrong code from a code that is no longer
+usable, and both are attempts. The app only counts wrong codes, and gives a reserved attempt back for a code that
+matched a transaction that is no longer usable, so the app limit is the more exact one.
+
 ## API Endpoints
 
 ### Grant Request (GNAP Transaction)
