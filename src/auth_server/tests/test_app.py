@@ -1813,6 +1813,8 @@ class TestAuthServer(TestCase):
         # secrets submitted by the client must not be logged either
         submitted_key = "submitted-symmetric-key-sentinel"
         submitted_nonce = "submitted-finish-nonce-sentinel"
+        # a client certificate holds personal data
+        headers = {"Client-Cert": "client-cert-sentinel"}
         grant_request = {
             "access_token": {"flags": ["bearer"]},
             "client": {"key": {"proof": "test", "jwk": {"kty": "oct", "kid": "test", "k": submitted_key}}},
@@ -1823,11 +1825,11 @@ class TestAuthServer(TestCase):
         }
 
         with self.assertLogs("auth_server", level="DEBUG") as logs:
-            issued = self.client.post("/transaction", json=grant_request).json()
-            pending = self.client.post("/transaction", json={**grant_request, "interact": interact})
+            issued = self.client.post("/transaction", json=grant_request, headers=headers).json()
+            pending = self.client.post("/transaction", json={**grant_request, "interact": interact}, headers=headers)
             continue_token = pending.json()["continue"]["access_token"]["value"]
             polled = self.client.post(
-                pending.json()["continue"]["uri"], headers={"Authorization": f"GNAP {continue_token}"}
+                pending.json()["continue"]["uri"], headers={**headers, "Authorization": f"GNAP {continue_token}"}
             )
 
         assert polled.status_code == 200
@@ -1837,6 +1839,7 @@ class TestAuthServer(TestCase):
             polled.json()["continue"]["access_token"]["value"],
             submitted_key,
             submitted_nonce,
+            headers["Client-Cert"],
         ]
         for secret in secrets_issued:
             assert not [line for line in logs.output if secret in line]

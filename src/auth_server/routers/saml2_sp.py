@@ -85,7 +85,7 @@ async def authenticate(
     # create a unique authn req reference to map this request to the current transaction
     authn_id = AuthnRequestRef(str(uuid.uuid4()))
     saml2_sp.authn_req_cache[authn_id] = transaction_id
-    logger.debug(f"Stored authn request[{log_safe(authn_id)}]: {log_safe(saml2_sp.authn_req_cache[authn_id])}")
+    logger.debug(f"Stored authn request[{log_safe(authn_id)}]: {log_safe(transaction_id)}")
 
     if idp is None:
         # No IdP requested, send user to discovery service
@@ -233,7 +233,6 @@ async def assertion_consumer_service(
     if not assertion_data or not saml2_sp:
         raise HTTPException(status_code=400, detail="SAML authentication not configured")
 
-    logger.debug(f"Auth response:\n{assertion_data}\n\n")
     if (transaction_id := saml2_sp.authn_req_cache.get(assertion_data.authn_req_ref)) is None:
         logger.error(f"Could not find authn req ref: {log_safe(assertion_data.authn_req_ref)}")
         raise HTTPException(status_code=400, detail="authentication request not found")
@@ -255,8 +254,9 @@ async def assertion_consumer_service(
                 break
         else:
             logger.error("authentication context mismatch: IdP did not assert any acceptable authentication context")
-            logger.error(f"Requested: {transaction_state.requested_subject.authentication_context}")
-            logger.error(f"Asserted: {assertion_data.session_info.authn_info}")
+            logger.error(f"Requested: {log_safe(transaction_state.requested_subject.authentication_context)}")
+            asserted = [authn_info.authn_class for authn_info in assertion_data.session_info.authn_info]
+            logger.error(f"Asserted: {log_safe(asserted)}")
             raise HTTPException(status_code=401, detail="authentication context mismatch")
 
     # only the authenticated user is written, and only once, while the transaction is pending, its interaction has

@@ -5,7 +5,6 @@ import base64
 import functools
 import importlib.util
 import pkgutil
-import pprint
 import sys
 import threading
 from collections.abc import Iterator, Sequence
@@ -833,7 +832,6 @@ async def process_assertion(saml_response: str) -> AssertionData | None:
         return None
 
     response, authn_ref = await get_authn_response(saml_response)
-    logger.debug(f"authn response: {response}")
 
     if authn_ref not in saml2_sp.authn_req_cache:
         logger.info("Unknown response")
@@ -958,10 +956,7 @@ async def get_authn_response(raw_response: str) -> tuple[AuthnResponse, AuthnReq
         logger.exception("SAML response is not verified")
         raise BadSAMLResponse("SAML response is not verified")
     except UnsolicitedResponse:
-        logger.error("Unsolicited SAML response")
-        # Extra debug to try and find the cause for some of these that seem to be incorrect
-        logger.debug(f"Outstanding queries cache: {saml2_sp.outstanding_queries_cache}")
-        logger.debug(f"Outstanding queries: {saml2_sp.outstanding_queries_cache.items()}")
+        logger.error(f"Unsolicited SAML response, InResponseTo: {log_safe(request_id)}")
         raise BadSAMLResponse("Unsolicited SAML response")
     except StatusError as e:
         if str(e).startswith(MALFORMED_RESPONSE_PREFIX):
@@ -1001,9 +996,12 @@ async def get_authn_response(raw_response: str) -> tuple[AuthnResponse, AuthnReq
     authn_reqref = AuthnRequestRef(authn_reqref)
     saml2_sp.outstanding_queries_cache.delete(session_id)
 
+    session_info = response.session_info()
+    # never log attribute values or the name id, they are personal data
     logger.debug(
-        f"Response {log_safe(session_id)}, request reference {log_safe(authn_reqref)}\n"
-        f"session info:\n{pprint.pformat(response.session_info())}\n\n"
+        f"Response {log_safe(session_id)}, request reference {log_safe(authn_reqref)}, "
+        f"issuer {log_safe(session_info.get('issuer'))}, "
+        f"attributes: {log_safe(', '.join(sorted(session_info.get('ava', {}))), max_length=1000)}"
     )
 
     return response, authn_reqref

@@ -87,7 +87,7 @@ async def transaction(
     # RFC 9635 requires Cache-Control: no-store on all grant responses
     response.headers["Cache-Control"] = "no-store"
 
-    logger.debug(f"client_cert: {client_cert}")
+    logger.debug(f"client_cert received: {client_cert is not None}")  # not the cert, it holds personal data
 
     request.context.client_cert = client_cert
     request.context.detached_jws = detached_jws
@@ -253,7 +253,7 @@ async def continue_transaction(
     # RFC 9635 requires Cache-Control: no-store on all grant responses
     response.headers["Cache-Control"] = "no-store"
 
-    logger.debug(f"client_cert: {client_cert}")
+    logger.debug(f"client_cert received: {client_cert is not None}")  # not the cert, it holds personal data
 
     request.context.client_cert = client_cert
     request.context.detached_jws = detached_jws

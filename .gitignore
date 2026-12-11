@@ -144,5 +144,10 @@ scripts/*.pem
 scripts/*.jwks
 scripts/*.jws
 
+# Private keys and server logs in the source tree
+src/auth_server/tests/data/ca/*.key
+src/auth_server/tests/data/ca/*.p12
+src/log.txt
+
 # git worktrees
 .worktrees

@@ -18,7 +18,7 @@ async def check_mtls_proof(gnap_key: Key, cert: str) -> bool:
     try:
         tls_cert = load_pem_from_str(cert)
     except ValueError:
-        logger.error(f"could not load client cert: {cert}")
+        logger.error("could not load client cert")  # not the value, a certificate holds personal data
         return False
 
     tls_fingerprint = rfc8705_fingerprint(tls_cert)
