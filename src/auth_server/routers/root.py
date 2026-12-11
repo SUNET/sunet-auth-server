@@ -87,7 +87,6 @@ async def transaction(
     # RFC 9635 requires Cache-Control: no-store on all grant responses
     response.headers["Cache-Control"] = "no-store"
 
-    logger.debug(f"grant_req: {grant_req}")
     logger.debug(f"client_cert: {client_cert}")
 
     request.context.client_cert = client_cert

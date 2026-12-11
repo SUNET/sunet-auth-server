@@ -1803,11 +1803,21 @@ class TestAuthServer(TestCase):
         self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")
         self.config["saml2_discovery_service_url"] = "https://disco.example.com/ds/"
         self._update_app_config(config=self.config)
-        grant_request = {"access_token": {"flags": ["bearer"]}, "client": {"key": {"proof": "test"}}}
+        # secrets submitted by the client must not be logged either
+        submitted_key = "submitted-symmetric-key-sentinel"
+        submitted_nonce = "submitted-finish-nonce-sentinel"
+        grant_request = {
+            "access_token": {"flags": ["bearer"]},
+            "client": {"key": {"proof": "test", "jwk": {"kty": "oct", "kid": "test", "k": submitted_key}}},
+        }
+        interact = {
+            "start": ["redirect"],
+            "finish": {"method": "redirect", "uri": "https://client.example.com/cb", "nonce": submitted_nonce},
+        }
 
         with self.assertLogs("auth_server", level="DEBUG") as logs:
             issued = self.client.post("/transaction", json=grant_request).json()
-            pending = self.client.post("/transaction", json={**grant_request, "interact": {"start": ["redirect"]}})
+            pending = self.client.post("/transaction", json={**grant_request, "interact": interact})
             continue_token = pending.json()["continue"]["access_token"]["value"]
             polled = self.client.post(
                 pending.json()["continue"]["uri"], headers={"Authorization": f"GNAP {continue_token}"}
@@ -1818,6 +1828,8 @@ class TestAuthServer(TestCase):
             issued["access_token"]["value"],
             continue_token,
             polled.json()["continue"]["access_token"]["value"],
+            submitted_key,
+            submitted_nonce,
         ]
         for secret in secrets_issued:
             assert not [line for line in logs.output if secret in line]

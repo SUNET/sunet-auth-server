@@ -635,7 +635,7 @@ class CommonFlow(BaseAuthFlow):
             )
 
         logger.info(f"OK:{self.state.key_reference}:{self.config.auth_token_audience}")
-        logger.debug(f"claims: {claims.model_dump(exclude_none=True)}")
+        logger.debug(f"claims issued: {sorted(claims.model_dump(exclude_none=True))}")  # names only, no values
         return None
 
     async def finalize_transaction(self: Self) -> GrantResponse | None:
