@@ -286,6 +286,16 @@ running process, which does not protect a deployment with several workers or ins
 | `PROOF_HTTPSIG_NONCE_REQUIRED` | Require a signed `nonce`. Disabling it leaves requests replayable until `proof_httpsig_max_age` expires | `true` |
 | `PROOF_EXTERNAL_BASE_URL` | Scheme and authority clients sign, see below | None |
 
+#### jws and jwsd
+
+The `created` header of the proof must be at most `proof_jws_max_age` old and not more than `proof_jws_clock_skew` in
+the future.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `PROOF_JWS_MAX_AGE` | How old the `created` of a proof may be | 5 minutes |
+| `PROOF_JWS_CLOCK_SKEW` | How far in the future the `created` of a proof may be | 30 seconds |
+
 #### Running behind a proxy
 
 `@target-uri` (httpsig) and `uri` (jws and jwsd) must match the URL the client used. A proxy that terminates TLS or
@@ -677,7 +687,7 @@ otherwise a bound token is usable as a plain bearer token:
 | Method | Check |
 | ------ | ----- |
 | `httpsig` | signature verified with `cnf.jwk` using the algorithm in `gnap_proof.alg` (the `alg` signature parameter must not be used), and `tag="gnap"`. The token does not carry the key's `kid`, so the resource server uses `cnf.jwk` as the only key and must not select a key by the `keyid` signature parameter (the AS already checked it). It covers `@method`, `@target-uri` and `authorization`, and for a request with a body also `content-digest` (and `content-type` when `proof_httpsig_require_content_type` is set). `Content-Digest` is verified against the raw body using `gnap_proof.content-digest-alg`, otherwise a captured signature can be reused with a modified body. `created` must be recent (the AS allows `proof_httpsig_max_age`) and a signed `nonce` should be accepted only once (the AS can require it with `proof_httpsig_nonce_required`), otherwise a captured request can be replayed for the lifetime of the token |
-| `jws` / `jwsd` | signature verified with `cnf.jwk`, and the protected header checked against the request: `htm` is the HTTP method, `uri` is the full request URI including path and query, `created` is recent (the AS allows `proof_jws_max_age`, 5 minutes by default), and `ath` is `b64url(SHA256(access token))`. The signature also covers the request body (`jws` payload, `jwsd` detached payload). Checking only `ath` and the signature allows a captured request to be replayed against another URI or method |
+| `jws` / `jwsd` | signature verified with `cnf.jwk`, and the protected header checked against the request: `htm` is the HTTP method, `uri` is the full request URI including path and query, `created` is recent (the AS allows `proof_jws_max_age`, 5 minutes by default) and not in the future beyond a small clock skew (the AS allows `proof_jws_clock_skew`, 30 seconds by default), and `ath` is `b64url(SHA256(access token))`. The signature also covers the request body (`jws` payload, `jwsd` detached payload). Checking only `ath` and the signature allows a captured request to be replayed against another URI or method. These proofs have no nonce, so a captured request can be replayed unchanged for as long as `created` is accepted |
 | `mtls` | RFC 8705 SHA-256 thumbprint of the client certificate equals `cnf["x5t#S256"]` |
 
 ### mTLS trust boundary
@@ -736,6 +746,11 @@ the header exactly as sent, so a proxy that changes its case or spacing breaks t
 
 A proof that is rejected while its signature is verified (for example a bad signature) already returned
 `invalid_client`.
+
+### `jws` and `jwsd` proofs dated in the future are rejected
+
+A proof with a `created` more than 30 seconds ahead of the server clock gets `400` `invalid_client`, earlier releases
+accepted it. Clients need a synchronized clock, or the deployment can raise `proof_jws_clock_skew`.
 
 ## Known Limitations
 
