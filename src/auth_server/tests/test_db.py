@@ -5,7 +5,7 @@ from collections.abc import Collection, Mapping
 from contextlib import AbstractContextManager
 from datetime import datetime, timedelta
 from typing import Any, Self
-from unittest import IsolatedAsyncioTestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -2101,3 +2101,27 @@ class TestProofNonceDBIndexSetup(IsolatedAsyncioTestCase):
         assert indexes["auto-discard-expires-at"]["key"] == [("expires_at", 1)]
         # the legacy nonce still blocks a replay
         assert await db.check_and_store(key_fingerprint="fp", nonce="legacy") is False
+
+
+class TestTransactionStateRepr(TestCase):
+    def test_secrets_are_not_in_repr_or_str(self: Self) -> None:
+        secret_fields = (
+            "continue_access_token",
+            "token_management_access_token",
+            "interaction_csrf_token",
+            "interaction_session_id",
+            "interaction_reference",
+            "user_code",
+            "continue_reference",
+            "token_reference",
+        )
+        state = TestState(
+            grant_request=GrantRequest(
+                access_token=AccessTokenRequest(flags=[AccessTokenFlags.BEARER]), client="client-key-ref"
+            ),
+            flow_name="test",
+            **{name: f"secret-{name}" for name in secret_fields},
+        )
+        for rendered in (repr(state), str(state), f"{state}"):
+            assert "secret-" not in rendered
+            assert state.transaction_id in rendered

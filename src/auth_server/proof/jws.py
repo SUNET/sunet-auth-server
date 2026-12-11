@@ -114,9 +114,6 @@ async def check_jwsd_proof(
             status_code=400, error_code=ErrorCode.INVALID_CLIENT, description="No detached JWS found"
         )
 
-    logger.debug(f"detached_jws: {request.context.detached_jws}")
-    logger.debug(f"detached_jws_body: {request.context.detached_jws_body}")
-
     # recreate jws
     try:
         header, client_payload_hash, signature = request.context.detached_jws.split(".")
@@ -127,25 +124,29 @@ async def check_jwsd_proof(
         )
 
     payload = base64url_encode(request.context.detached_jws_body)
-    logger.debug(f"payload: {payload}")
 
     # check hash of payload
     payload_hash = hash_with(SHA256(), request.context.detached_jws_body.encode())
-    if payload_hash != base64url_decode(client_payload_hash):
+    try:
+        decoded_client_hash = base64url_decode(client_payload_hash)
+    except ValueError:
+        logger.exception("invalid payload hash encoding")
+        raise GNAPErrorException(
+            status_code=400, error_code=ErrorCode.INVALID_CLIENT, description="invalid format for detached jws"
+        )
+    if payload_hash != decoded_client_hash:
         logger.error(f"invalid payload hash: {repr(payload_hash)}")
         raise GNAPErrorException(
             status_code=400, error_code=ErrorCode.INVALID_CLIENT, description="invalid payload hash"
         )
 
     raw_jws = f"{header}.{payload}.{signature}"
-    logger.debug(f"raw_jws: {raw_jws}")
 
     # deserialize jws
     _jws = jws.JWS()
     try:
         _jws.deserialize(raw_jws=raw_jws)
         logger.info("Detached JWS token deserialized")
-        logger.debug(f"JWS: {_jws.objects}")
     except jws.InvalidJWSObject as e:
         logger.error(f"Failed to deserialize detached jws: {e}")
         raise GNAPErrorException(status_code=400, error_code=ErrorCode.INVALID_CLIENT, description=str(e))
@@ -181,7 +182,7 @@ def verify_jws(jws_obj: jws.JWS, client_key: jwk.JWK | None = None, gnap_key: Ke
             jws_obj.verify(client_key)
             logger.info("JWS token verified")
             return True
-        except jws.InvalidJWSSignature as e:
+        except (JWException, ValueError) as e:  # InvalidJWSSignature, or e.g. an algorithm not usable with the key
             logger.error(f"JWS signature failure: {e}")
             raise GNAPErrorException(
                 status_code=400, error_code=ErrorCode.INVALID_CLIENT, description="JWS signature could not be verified"

@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Self
 from unittest import IsolatedAsyncioTestCase, TestCase, mock
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -35,6 +35,7 @@ from auth_server.cert_utils import (
 from auth_server.config import AuthServerConfig, ClientKey, load_config
 from auth_server.db.client import MultipleDocumentsReturned
 from auth_server.db.transaction_state import AuthSource, FlowState, TestState, TransactionState, TransactionStateDB
+from auth_server.errors import GNAPErrorException
 from auth_server.flows import StopTransactionException, TestFlow
 from auth_server.middleware import JOSEPreparer
 from auth_server.models.claims import Claims, Confirmation
@@ -65,6 +66,7 @@ from auth_server.models.jose import (
     SymmetricJWK,
 )
 from auth_server.models.status import Status
+from auth_server.proof.jws import check_jwsd_proof
 from auth_server.routers import interaction
 from auth_server.routers.interaction import (
     MAX_CLIENT_NAME_LENGTH,
@@ -74,6 +76,7 @@ from auth_server.routers.interaction import (
     _logo_domain_allowed,
     _safe_https_uri,
 )
+from auth_server.routers.root import _parse_gnap_authorization
 from auth_server.saml2 import AuthnInfo, NameID, SAMLAttributes, SessionInfo, clear_saml2_sp
 from auth_server.testing import MongoTemporaryInstance
 from auth_server.tests.utils import create_cert, create_tls_fed_metadata, tls_fed_metadata_to_jws
@@ -618,6 +621,18 @@ class TestAuthServer(TestCase):
         response = self._jws_delete_token(manage, key=self.client_jwk)
         assert response.status_code == 204, response.text
 
+    def test_malformed_detached_jws_hash_is_invalid_client(self: Self) -> None:
+        request = MagicMock()
+        request.context.detached_jws = "a.b.c"  # a one character segment is not valid base64
+        request.context.detached_jws_body = "{}"
+        with self.assertRaises(GNAPErrorException) as ctx:
+            asyncio.run(check_jwsd_proof(request=request, gnap_key=MagicMock()))
+        assert ctx.exception.status_code == 400
+
+    def test_authorization_scheme_may_be_followed_by_several_spaces(self: Self) -> None:
+        assert _parse_gnap_authorization("GNAP   abc") == "abc"
+        assert _parse_gnap_authorization("GNAP    ") is None
+
     def test_bound_token_revoke_jwsd(self: Self) -> None:
         req = GrantRequest(
             client=Client(
@@ -647,7 +662,7 @@ class TestAuthServer(TestCase):
         manage = response.json()["access_token"]["manage"]
         mgmt_token = manage["access_token"]["value"]
 
-        def delete(key: jwk.JWK) -> httpx.Response:
+        def delete(key: jwk.JWK, scheme: str = "GNAP") -> httpx.Response:
             delete_header = {
                 **jws_header,
                 "htm": SupportedHTTPMethods.DELETE.value,
@@ -663,11 +678,14 @@ class TestAuthServer(TestCase):
             return self.client.request(
                 "DELETE",
                 manage["uri"],
-                headers={"Detached-JWS": f"{h}.{empty_hash}.{s}", "Authorization": f"GNAP {mgmt_token}"},
+                headers={"Detached-JWS": f"{h}.{empty_hash}.{s}", "Authorization": f"{scheme} {mgmt_token}"},
             )
 
-        assert delete(jwk.JWK.generate(kid=self.client_jwk.key_id, kty="EC", crv="P-256")).status_code == 400
-        response = delete(self.client_jwk)
+        response = delete(jwk.JWK.generate(kid=self.client_jwk.key_id, kty="EC", crv="P-256"))
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "invalid_client"
+        # the authorization scheme is case-insensitive
+        response = delete(self.client_jwk, scheme="gnap")
         assert response.status_code == 204, response.text
 
     def test_claims_confirmation_serialization(self: Self) -> None:
@@ -1780,6 +1798,42 @@ class TestAuthServer(TestCase):
         assert response.status_code == 403
         assert response.json()["error"]["code"] == "user_denied"
 
+    def test_tokens_are_not_logged(self: Self) -> None:
+        self.config["auth_flows"] = json.dumps(["TestFlow"])
+        self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")
+        self.config["saml2_discovery_service_url"] = "https://disco.example.com/ds/"
+        self._update_app_config(config=self.config)
+        # secrets submitted by the client must not be logged either
+        submitted_key = "submitted-symmetric-key-sentinel"
+        submitted_nonce = "submitted-finish-nonce-sentinel"
+        grant_request = {
+            "access_token": {"flags": ["bearer"]},
+            "client": {"key": {"proof": "test", "jwk": {"kty": "oct", "kid": "test", "k": submitted_key}}},
+        }
+        interact = {
+            "start": ["redirect"],
+            "finish": {"method": "redirect", "uri": "https://client.example.com/cb", "nonce": submitted_nonce},
+        }
+
+        with self.assertLogs("auth_server", level="DEBUG") as logs:
+            issued = self.client.post("/transaction", json=grant_request).json()
+            pending = self.client.post("/transaction", json={**grant_request, "interact": interact})
+            continue_token = pending.json()["continue"]["access_token"]["value"]
+            polled = self.client.post(
+                pending.json()["continue"]["uri"], headers={"Authorization": f"GNAP {continue_token}"}
+            )
+
+        assert polled.status_code == 200
+        secrets_issued = [
+            issued["access_token"]["value"],
+            continue_token,
+            polled.json()["continue"]["access_token"]["value"],
+            submitted_key,
+            submitted_nonce,
+        ]
+        for secret in secrets_issued:
+            assert not [line for line in logs.output if secret in line]
+
     def test_interaction_consent_rejects_wrong_csrf_token(self: Self) -> None:
         self.config["auth_flows"] = json.dumps(["TestFlow"])
         self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")
@@ -1801,13 +1855,15 @@ class TestAuthServer(TestCase):
         # load the consent screen so a csrf token exists to get wrong
         assert self.client.get(interaction_response["redirect"]).status_code == 200
 
-        response = self.client.post(
-            f"/interaction/consent/{transaction_id}",
-            data={"csrf_token": "not_the_csrf_token", "decision": "approve"},
-            follow_redirects=False,
-        )
-        assert response.status_code == 403
-        assert self._get_transaction_state_by_id(transaction_id).flow_state is FlowState.PENDING
+        # a non-ASCII token must be refused, not raise in the constant time comparison
+        for wrong_token in ("not_the_csrf_token", "tök"):
+            response = self.client.post(
+                f"/interaction/consent/{transaction_id}",
+                data={"csrf_token": wrong_token, "decision": "approve"},
+                follow_redirects=False,
+            )
+            assert response.status_code == 403
+            assert self._get_transaction_state_by_id(transaction_id).flow_state is FlowState.PENDING
 
     def test_interaction_consent_rejects_other_browser(self: Self) -> None:
         self.config["auth_flows"] = json.dumps(["TestFlow"])
@@ -3378,6 +3434,121 @@ class TestAuthServer(TestCase):
         # revoking again finds nothing
         response = self.client.delete(manage["uri"], headers={"Authorization": f"GNAP {mgmt_token}"})
         assert response.status_code == 404
+
+    def _bearer_token_management(self: Self) -> dict[str, Any]:
+        response = self.client.post(
+            "/transaction", json={"access_token": {"flags": ["bearer"]}, "client": {"key": {"proof": "test"}}}
+        )
+        assert response.status_code == 200
+        return response.json()["access_token"]["manage"]
+
+    def test_non_ascii_access_token_is_denied(self: Self) -> None:
+        _, grant_response = self._start_stale_write_transaction()
+        continue_uri = grant_response["continue"]["uri"]
+        manage = self._bearer_token_management()
+        # headers are decoded as latin-1, comparing a non-ASCII str must not end up as a server error
+        headers = {"Authorization": "GNAP tök".encode("latin-1")}
+        for method, uri, code in [
+            ("POST", continue_uri, "invalid_continuation"),
+            ("DELETE", continue_uri, "invalid_continuation"),
+            ("DELETE", manage["uri"], "invalid_request"),
+        ]:
+            with self.subTest(method=method, uri=uri):
+                response = self.client.request(method, uri, headers=headers)
+                assert response.status_code == 401, response.text
+                assert response.json()["error"]["code"] == code
+
+    def test_missing_stored_token_matches_nothing(self: Self) -> None:
+        _, grant_response = self._start_stale_write_transaction()
+        continue_uri = grant_response["continue"]["uri"]
+        manage = self._bearer_token_management()
+        self.transaction_states.update_many(
+            {}, {"$unset": {"continue_access_token": "", "token_management_access_token": ""}}
+        )
+        headers = {"Authorization": "GNAP None"}
+        for method, uri in [("POST", continue_uri), ("DELETE", continue_uri), ("DELETE", manage["uri"])]:
+            with self.subTest(method=method, uri=uri):
+                response = self.client.request(method, uri, headers=headers)
+                assert response.status_code == 401, response.text
+
+    def test_token_management_requires_gnap_authorization(self: Self) -> None:
+        manage = self._bearer_token_management()
+        mgmt_token = manage["access_token"]["value"]
+        cases: list[dict[str, str]] = [
+            {"Authorization": f"Bearer {mgmt_token}"},
+            {"Authorization": f"GNAPx {mgmt_token}"},
+            {"Authorization": "GNAP "},
+            {"Authorization": "GNAP"},
+            {},
+        ]
+        for headers in cases:
+            with self.subTest(headers=headers):
+                response = self.client.delete(manage["uri"], headers=headers)
+                assert response.status_code == 401
+                assert response.json()["error"] == {
+                    "code": "invalid_request",
+                    "description": "missing token management access token",
+                }
+
+    def test_authorization_scheme_is_case_insensitive(self: Self) -> None:
+        _, grant_response = self._start_stale_write_transaction()
+        continue_uri = grant_response["continue"]["uri"]
+        token = grant_response["continue"]["access_token"]["value"]
+        # poll, with the transaction looked up by reference and by the token itself
+        response = self.client.post(continue_uri, json={}, headers={"Authorization": f"gnap {token}"})
+        assert response.status_code == 200, response.text
+        token = response.json()["continue"]["access_token"]["value"]
+        response = self.client.post("/continue", json={}, headers={"Authorization": f"gnap {token}"})
+        assert response.status_code == 200, response.text
+        token = response.json()["continue"]["access_token"]["value"]
+        response = self.client.delete(continue_uri, headers={"Authorization": f"gnap {token}"})
+        assert response.status_code == 204, response.text
+
+        manage = self._bearer_token_management()
+        headers = {"Authorization": f"gnap {manage['access_token']['value']}"}
+        response = self.client.delete(manage["uri"], headers=headers)
+        assert response.status_code == 204, response.text
+
+    def test_mtls_continuation_proof_failure_is_invalid_client(self: Self) -> None:
+        self.config["auth_flows"] = json.dumps(["InteractionFlow"])
+        self.config["pysaml2_config_path"] = str(Path(__file__).with_name("data") / "saml" / "saml2_settings.py")
+        self.config["saml2_discovery_service_url"] = "https://disco.example.com/ds/"
+        self._update_app_config(config=self.config)
+
+        req = GrantRequest(
+            client=Client(key=Key(proof=Proof(method=ProofMethod.MTLS), cert=self.client_cert_str)),
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+            interact=InteractionRequest(start=[StartInteractionMethod.REDIRECT]),
+        )
+        response = self.client.post(
+            "/transaction", json=req.dict(exclude_none=True), headers={"Client-Cert": self.client_cert_str}
+        )
+        assert response.status_code == 200, response.text
+        continue_uri = response.json()["continue"]["uri"]
+        authorization = {"Authorization": f"GNAP {response.json()['continue']['access_token']['value']}"}
+        transaction_id = response.json()["interact"]["redirect"].split("http://testserver/interaction/redirect/")[1]
+        _, other_cert = create_cert(common_name="other.example.com")
+        other_cert_header = {**authorization, "Client-Cert": serialize_certificate(cert=other_cert)}
+
+        def assert_invalid_client(response: httpx.Response, status_code: int) -> None:
+            assert response.status_code == status_code, response.text
+            assert response.json()["error"]["code"] == "invalid_client"
+
+        # pending
+        assert_invalid_client(self.client.post(continue_uri, json={}, headers=authorization), 400)
+        assert_invalid_client(self.client.post(continue_uri, json={}, headers=other_cert_header), 401)
+        # revocation
+        assert_invalid_client(self.client.delete(continue_uri, headers=authorization), 400)
+        assert_invalid_client(self.client.delete(continue_uri, headers=other_cert_header), 401)
+
+        self._approve_interaction(transaction_id)
+        assert_invalid_client(self.client.post(continue_uri, json={}, headers=authorization), 400)
+        assert_invalid_client(self.client.post(continue_uri, json={}, headers=other_cert_header), 401)
+        # the failed requests did not use up the grant
+        response = self.client.post(
+            continue_uri, json={}, headers={**authorization, "Client-Cert": self.client_cert_str}
+        )
+        assert response.status_code == 200, response.text
 
     def test_transaction_interaction_flow_requires_interaction(self: Self) -> None:
         # a grant request without an interaction request must not be approved by the interaction flow,

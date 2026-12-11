@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Self, TypeVar
@@ -124,6 +124,11 @@ class AuthSource(StrEnum):
     TEST = "test"
 
 
+_LOGGABLE_STATE_FIELDS = frozenset(
+    {"transaction_id", "flow_state", "auth_source", "flow_name", "flow_step", "created_at", "expires_at"}
+)
+
+
 class TransactionState(BaseModel, ABC):
     transaction_id: str = Field(default_factory=get_hex_uuid4)
     flow_state: FlowState = Field(default=FlowState.PROCESSING)
@@ -151,6 +156,13 @@ class TransactionState(BaseModel, ABC):
     flow_step: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     expires_at: datetime = Field(default_factory=utc_now)  # default to now, set new expire_at when saving the state
+
+    def __repr_args__(self: Self) -> Iterable[tuple[str | None, Any]]:
+        """
+        Only show fields that are safe to log, in repr() and str(). The state holds live tokens, interaction secrets
+        and personal data of the user. A field not listed here is left out, so a new secret is never logged by default.
+        """
+        return [(name, value) for name, value in super().__repr_args__() if name in _LOGGABLE_STATE_FIELDS]
 
     @classmethod
     def from_dict(cls: type[T], state: Mapping[str, Any]) -> T:

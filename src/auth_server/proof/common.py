@@ -14,12 +14,10 @@ logger = logging.getLogger(__name__)
 
 async def load_config_key(client_key: ClientKey) -> Key:
     logger.info("Trying to load client key from config")
-    logger.debug(f"client_key: {client_key}")
 
     # JWK
     if client_key.jwk:
         logger.info("Loading JWK from config")
-        logger.debug(f"client_key.jwk: {client_key.jwk}")
         if client_key.jwk.kty is KeyType.EC:
             return Key(proof=client_key.proof, jwk=ECJWK(**client_key.jwk.dict(exclude_unset=True)))
         elif client_key.jwk.kty is KeyType.RSA:
