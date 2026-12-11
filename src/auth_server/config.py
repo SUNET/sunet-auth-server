@@ -93,9 +93,11 @@ class AuthServerConfig(BaseSettings):
     # only matches example.org. An empty list disables client logos.
     client_logo_allowed_domains: list[str] = Field(default_factory=lambda: ["sunet.se", "*.sunet.se"])
     http_client_timeout: timedelta = Field(default=timedelta(seconds=10), gt=timedelta(0))
-    proof_jws_max_age: timedelta = Field(default=timedelta(minutes=5))
-    proof_httpsig_max_age: timedelta = Field(default=timedelta(minutes=5))
-    proof_httpsig_clock_skew: timedelta = Field(default=timedelta(seconds=30))
+    proof_jws_max_age: timedelta = Field(default=timedelta(minutes=5), gt=timedelta(0))
+    # how far in the future the created time of a jws or jwsd proof may be
+    proof_jws_clock_skew: timedelta = Field(default=timedelta(seconds=30), ge=timedelta(0))
+    proof_httpsig_max_age: timedelta = Field(default=timedelta(minutes=5), gt=timedelta(0))
+    proof_httpsig_clock_skew: timedelta = Field(default=timedelta(seconds=30), ge=timedelta(0))
     # Public base URL (scheme and authority) clients sign for httpsig and jws proofs, set when running behind a
     # proxy that rewrites scheme, host or port. Never derived from forwarded headers.
     proof_external_base_url: AnyUrl | None = None

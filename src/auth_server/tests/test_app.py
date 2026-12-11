@@ -3996,6 +3996,60 @@ class TestAuthServer(TestCase):
                     assert response.status_code == 400, response.text
                     assert response.json()["error"]["code"] == "invalid_client"
 
+    def test_jws_proof_created_in_the_future(self: Self) -> None:
+        self.config["auth_flows"] = json.dumps(["InteractionFlow"])
+        self._update_app_config(config=self.config)
+
+        def grant(method: ProofMethod, ahead: timedelta, created: str | None = None) -> httpx.Response:
+            header = {
+                "typ": SupportedJWSType.JWS if method is ProofMethod.JWS else SupportedJWSType.JWSD,
+                "alg": SupportedAlgorithms.ES256.value,
+                "kid": self.client_jwk.key_id,
+                "htm": SupportedHTTPMethods.POST.value,
+                "uri": "http://testserver/transaction",
+                "created": created or int((utc_now() + ahead).timestamp()),
+            }
+            req = GrantRequest(
+                client=Client(
+                    key=Key(proof=Proof(method=method), jwk=ECJWK(**self.client_jwk.export_public(as_dict=True)))
+                ),
+                access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+                interact=InteractionRequest(start=[StartInteractionMethod.REDIRECT]),
+            )
+            payload = req.model_dump_json(exclude_unset=True).encode()
+            if method is ProofMethod.JWS:
+                _jws = jws.JWS(payload=payload)
+                _jws.add_signature(key=self.client_jwk, protected=json.dumps(header))
+                return self.client.post(
+                    "/transaction",
+                    content=_jws.serialize(compact=True),
+                    headers={"Content-Type": "application/jose+json"},
+                )
+            return self.client.post(
+                "/transaction",
+                content=payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "Detached-JWS": self._detached_jws(payload, header, self.client_jwk),
+                },
+            )
+
+        skew = load_config().proof_jws_clock_skew
+        for method in (ProofMethod.JWS, ProofMethod.JWSD):
+            with self.subTest(method=method):
+                # a client clock slightly ahead of the server is accepted
+                response = grant(method, timedelta(seconds=10))
+                assert response.status_code == 200, response.text
+
+                response = grant(method, skew + timedelta(minutes=1))
+                assert response.status_code == 400, response.text
+                assert response.json()["error"]["code"] == "invalid_client"
+
+                # a timestamp without timezone is refused, not an error in the comparison
+                response = grant(method, timedelta(0), created=utc_now().replace(tzinfo=None).isoformat())
+                assert response.status_code == 400, response.text
+                assert response.json()["error"]["code"] == "invalid_client"
+
     def test_delete_continue_with_wrong_token_is_denied(self: Self) -> None:
         transaction_id, grant_response = self._start_stale_write_transaction()
         other_transaction_id, other_grant_response = self._start_stale_write_transaction()

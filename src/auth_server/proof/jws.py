@@ -40,11 +40,19 @@ async def verify_gnap_jws(
 
     # Verify that the request is reasonably fresh
     if utc_now() - jws_header.created > config.proof_jws_max_age:
-        logger.error(f"jws is to old: {utc_now() - jws_header.created} > {config.proof_jws_max_age}")
+        logger.error(f"jws is too old: {utc_now() - jws_header.created} > {config.proof_jws_max_age}")
         raise GNAPErrorException(
             status_code=400,
             error_code=ErrorCode.INVALID_CLIENT,
-            description=f"jws is to old: >{config.proof_jws_max_age}",
+            description=f"jws is too old: >{config.proof_jws_max_age}",
+        )
+    # a proof dated in the future would stay valid until created + max age
+    if jws_header.created - utc_now() > config.proof_jws_clock_skew:
+        logger.error(f"jws is created in the future: {jws_header.created - utc_now()} > {config.proof_jws_clock_skew}")
+        raise GNAPErrorException(
+            status_code=400,
+            error_code=ErrorCode.INVALID_CLIENT,
+            description=f"jws is created in the future: >{config.proof_jws_clock_skew}",
         )
 
     # The HTTP Method used to make this request, as an uppercase ASCII string.
@@ -91,9 +99,9 @@ async def check_jws_proof(
     try:
         jws_header = GNAPJOSEHeader(**request.context.jws_obj.jose_header)
     except ValidationError as e:
-        logger.error("Missing JWS header")
+        logger.error(f"Invalid JWS header: {e}")
         raise GNAPErrorException(
-            status_code=400, error_code=ErrorCode.INVALID_CLIENT, description=f"Missing JWS header: {e}"
+            status_code=400, error_code=ErrorCode.INVALID_CLIENT, description=f"Invalid JWS header: {e}"
         )
 
     if jws_header.typ not in [SupportedJWSType.JWS, SupportedJWSTypeLegacy.JWS]:
@@ -156,7 +164,7 @@ async def check_jwsd_proof(
     try:
         jws_header = GNAPJOSEHeader(**_jws.jose_header)
     except ValidationError as e:
-        logger.error(f"Missing Detached JWS header: {e}")
+        logger.error(f"Invalid Detached JWS header: {e}")
         raise GNAPErrorException(status_code=400, error_code=ErrorCode.INVALID_CLIENT, description=str(e))
 
     if jws_header.typ not in [SupportedJWSType.JWSD, SupportedJWSTypeLegacy.JWSD]:
