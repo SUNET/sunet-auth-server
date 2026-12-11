@@ -767,7 +767,7 @@ class ConfigFlow(CommonFlow):
         if client_key is None:
             raise NextFlowException(status_code=400, detail="no client key found")
 
-        logger.debug(f"key by reference found: {client_key}")
+        logger.debug("key by reference found")  # not the key itself, it may hold a secret
         self.state.grant_request.client.key = client_key
         # Load any claims associated with the key
         if self.state.key_reference in self.config.client_keys:  # please mypy

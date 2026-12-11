@@ -107,12 +107,11 @@ class TestSAMLSP(TestCase):
         self.transaction_states.insert_one(self.test_transaction_state.dict(exclude_none=True))
         self.test_idp = "https://idp.example.com/simplesaml/saml2/idp/metadata.php"
         self.test_idp2 = "https://idp2.example.com/simplesaml/saml2/idp/metadata.php"
-        self.outstanding_queries_cache = OutstandingQueriesCache(
-            db_client=MongoClient(self.mongo_db.uri, tz_aware=True)
-        )
-        self.authentication_request_cache = AuthenticationRequestCache(
-            db_client=MongoClient(self.mongo_db.uri, tz_aware=True)
-        )
+        self.db_client: MongoClient = MongoClient(self.mongo_db.uri, tz_aware=True)
+        # cleanups run after tearDown, which still needs the client
+        self.addCleanup(self.db_client.close)
+        self.outstanding_queries_cache = OutstandingQueriesCache(db_client=self.db_client)
+        self.authentication_request_cache = AuthenticationRequestCache(db_client=self.db_client)
         self.test_session_info = SessionInfo(
             issuer="https://idp.example.com/simplesaml/saml2/idp/metadata.php",
             authn_info=[
@@ -399,6 +398,31 @@ class TestSAMLSP(TestCase):
         assert transaction_state.saml_session_info.issuer == self.test_session_info.issuer
         assert transaction_state.saml_session_info.attributes == self.test_session_info.attributes
 
+    def test_saml_acs_does_not_log_personal_data(self: Self) -> None:
+        with self.assertLogs("auth_server", level="DEBUG") as logs:
+            request_id = self._start_authn()
+            saml_response = self._generate_auth_response(request_id, self.saml_response_tpl_success)
+            response = self._post_saml_response(saml_response)
+
+        assert response.status_code == 303
+        personal_data = [
+            "Testsson",
+            "Test Testaren",
+            "eppn@idp.example.com",
+            "testsson@example.com",
+            "190102031234",
+            "19010203",
+            "urn:mace:swamid.se:example.com:role:member",
+            # name id and eduPersonTargetedID
+            "1f87035b4c1325b296a53d92097e6b3fa36d7e30ee82e3fcb0680d60243c1f03",
+            "398f4967ef4ec07985d93a9200d3891184b9c0f6c79db53280894ae75673eab8",
+            base64.b64encode(saml_response).decode("utf-8"),
+        ]
+        for value in personal_data:
+            assert not [line for line in logs.output if value in line], value
+        # the names of the released attributes are still logged
+        assert [line for line in logs.output if "eduPersonPrincipalName" in line]
+
     def test_saml_acs_wrong_state(self: Self) -> None:
         transaction_id = self.test_transaction_state.transaction_id
         request_id = self._start_authn()
@@ -667,7 +691,7 @@ class TestSAMLSP(TestCase):
         assert transaction_state.saml_session_info is None
 
     def test_replay_cache(self: Self) -> None:
-        cache = ReplayCache(db_client=MongoClient(self.mongo_db.uri, tz_aware=True), collection=f"replay_{uuid4().hex}")
+        cache = ReplayCache(db_client=self.db_client, collection=f"replay_{uuid4().hex}")
         key = uuid4().hex
         assert cache.check_and_insert(key, utc_now() + timedelta(hours=1)) is True
         assert cache.check_and_insert(key, utc_now() + timedelta(hours=1)) is False

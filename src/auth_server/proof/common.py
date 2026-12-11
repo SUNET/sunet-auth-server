@@ -32,7 +32,6 @@ async def load_config_key(client_key: ClientKey) -> Key:
     # cert
     elif client_key.cert:
         logger.info("Loading cert from config")
-        logger.debug(f"client_key.cert: {client_key.cert}")
         return Key(proof=client_key.proof, cert=client_key.cert)
     # cert#S256
     elif client_key.cert_S256:
