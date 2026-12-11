@@ -2,7 +2,7 @@ import asyncio
 import base64
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime, timedelta
@@ -34,7 +34,14 @@ from auth_server.cert_utils import (
 )
 from auth_server.config import AuthServerConfig, ClientKey, load_config
 from auth_server.db.client import MultipleDocumentsReturned
-from auth_server.db.transaction_state import AuthSource, FlowState, TestState, TransactionState, TransactionStateDB
+from auth_server.db.transaction_state import (
+    AuthSource,
+    FlowState,
+    TestState,
+    TransactionState,
+    TransactionStateDB,
+    get_transaction_state_db,
+)
 from auth_server.errors import GNAPErrorException
 from auth_server.flows import StopTransactionException, TestFlow
 from auth_server.middleware import JOSEPreparer
@@ -3745,13 +3752,14 @@ class TestAuthServer(TestCase):
         jws_header: dict[str, Any],
         client_header: dict[str, str],
         htm: str,
+        key: jwk.JWK | None = None,
     ) -> httpx.Response:
         # DELETE has no content: the client sends an attached JWS with an empty payload
         jws_header = {**jws_header, "htm": htm, "uri": continue_response["uri"], "created": int(utc_now().timestamp())}
         access_token_hash = hash_with(SHA256(), continue_response["access_token"]["value"].encode())
         jws_header["ath"] = base64.urlsafe_b64encode(access_token_hash).decode("ascii").rstrip("=")
         _jws = jws.JWS(payload=b"")
-        _jws.add_signature(key=self.client_jwk, protected=json.dumps(jws_header))
+        _jws.add_signature(key=key or self.client_jwk, protected=json.dumps(jws_header))
         headers = {**client_header, "Authorization": f"GNAP {continue_response['access_token']['value']}"}
         return self.client.request(
             "DELETE", continue_response["uri"], content=_jws.serialize(compact=True), headers=headers
@@ -3765,7 +3773,431 @@ class TestAuthServer(TestCase):
 
         # the grant is gone
         response = self._jws_continue_delete(continue_response, jws_header, client_header, htm="DELETE")
-        assert response.status_code != 204
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "invalid_continuation"
+
+    def _assert_empty_body_polling(
+        self: Self,
+        grant_response: dict[str, Any],
+        poll: Callable[..., httpx.Response],
+    ) -> None:
+        """Poll a grant without any content, before and after the interaction is completed."""
+        continue_response = grant_response["continue"]
+        transaction_id = grant_response["interact"]["redirect"].split("http://testserver/interaction/redirect/")[1]
+        first_token = continue_response["access_token"]["value"]
+
+        # the proof is checked also without content, a failed poll does not rotate the token
+        other_key = jwk.JWK.generate(kid=self.client_jwk.key_id, kty="EC", crv="P-256")
+        response = poll(continue_response, other_key)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_client"
+        assert self._get_transaction_doc(transaction_id)["continue_access_token"] == first_token
+
+        # the proof is bound to the access token it polls with (ath), the uri alone may not identify the grant
+        response = poll(continue_response, self.client_jwk, ath_token="another-token")
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_client"
+        assert self._get_transaction_doc(transaction_id)["continue_access_token"] == first_token
+
+        # a proof older than the max age is not accepted, the same poll with a fresh one is (below)
+        stale = load_config().proof_jws_max_age + timedelta(minutes=1)
+        response = poll(continue_response, self.client_jwk, age=stale)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_client"
+        assert self._get_transaction_doc(transaction_id)["continue_access_token"] == first_token
+
+        # pending
+        response = poll(continue_response, self.client_jwk)
+        assert response.status_code == 200, response.text
+        assert "access_token" not in response.json()
+        continue_response = response.json()["continue"]
+        assert continue_response["access_token"]["value"] != first_token
+
+        # a proof made for the rotated token is not valid with the new one
+        response = poll(continue_response, self.client_jwk, ath_token=first_token)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_client"
+
+        # approved
+        self._approve_interaction(transaction_id)
+        # the approved grant is continued on another code path, the proof must be checked there too
+        response = poll(continue_response, other_key)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_client"
+        assert self._get_transaction_doc(transaction_id)["flow_state"] == FlowState.APPROVED.value
+        response = poll(continue_response, self.client_jwk, ath_token=first_token)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_client"
+        assert self._get_transaction_doc(transaction_id)["flow_state"] == FlowState.APPROVED.value
+        response = poll(continue_response, self.client_jwk, age=stale)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_client"
+        assert self._get_transaction_doc(transaction_id)["flow_state"] == FlowState.APPROVED.value
+
+        response = poll(continue_response, self.client_jwk)
+        assert response.status_code == 200, response.text
+        assert response.json()["access_token"]["value"]
+        assert self._get_transaction_doc(transaction_id)["flow_state"] == FlowState.FINALIZED.value
+
+    def test_transaction_jws_continue_empty_body_polling(self: Self) -> None:
+        self._interaction_config()
+        self.config["auth_flows"] = json.dumps(["InteractionFlow"])
+        self._update_app_config(config=self.config)
+        jws_header = {
+            "typ": SupportedJWSType.JWS,
+            "alg": SupportedAlgorithms.ES256.value,
+            "kid": self.client_jwk.key_id,
+            "htm": SupportedHTTPMethods.POST.value,
+            "uri": "http://testserver/transaction",
+            "created": int(utc_now().timestamp()),
+        }
+        req = GrantRequest(
+            client=Client(
+                key=Key(proof=Proof(method=ProofMethod.JWS), jwk=ECJWK(**self.client_jwk.export_public(as_dict=True)))
+            ),
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+            interact=InteractionRequest(start=[StartInteractionMethod.REDIRECT]),
+        )
+        _jws = jws.JWS(payload=req.model_dump_json(exclude_unset=True))
+        _jws.add_signature(key=self.client_jwk, protected=json.dumps(jws_header))
+        response = self.client.post(
+            "/transaction", content=_jws.serialize(compact=True), headers={"Content-Type": "application/jose+json"}
+        )
+        assert response.status_code == 200, response.text
+
+        def poll(
+            continue_response: dict[str, Any], key: jwk.JWK, ath_token: str | None = None, age: timedelta = timedelta()
+        ) -> httpx.Response:
+            token = continue_response["access_token"]["value"]
+            poll_header = {
+                **jws_header,
+                "uri": continue_response["uri"],
+                "created": int((utc_now() - age).timestamp()),
+                "ath": base64.urlsafe_b64encode(hash_with(SHA256(), (ath_token or token).encode()))
+                .decode("ascii")
+                .rstrip("="),
+            }
+            # an attached JWS with an empty payload, there is no continue request
+            poll_jws = jws.JWS(payload=b"")
+            poll_jws.add_signature(key=key, protected=json.dumps(poll_header))
+            return self.client.post(
+                continue_response["uri"],
+                content=poll_jws.serialize(compact=True),
+                headers={"Content-Type": "application/jose+json", "Authorization": f"GNAP {token}"},
+            )
+
+        self._assert_empty_body_polling(response.json(), poll)
+
+    @staticmethod
+    def _detached_jws(payload: bytes, header: dict[str, Any], key: jwk.JWK) -> str:
+        _jws = jws.JWS(payload=payload)
+        _jws.add_signature(key=key, protected=json.dumps(header))
+        protected, _, signature = _jws.serialize(compact=True).split(".")
+        return f"{protected}.{base64url_encode(hash_with(SHA256(), payload))}.{signature}"
+
+    def test_transaction_jwsd_continue_empty_body_polling(self: Self) -> None:
+        self._interaction_config()
+        self.config["auth_flows"] = json.dumps(["InteractionFlow"])
+        self._update_app_config(config=self.config)
+        jws_header = {
+            "typ": SupportedJWSType.JWSD,
+            "alg": SupportedAlgorithms.ES256.value,
+            "kid": self.client_jwk.key_id,
+            "htm": SupportedHTTPMethods.POST.value,
+            "uri": "http://testserver/transaction",
+            "created": int(utc_now().timestamp()),
+        }
+        req = GrantRequest(
+            client=Client(
+                key=Key(proof=Proof(method=ProofMethod.JWSD), jwk=ECJWK(**self.client_jwk.export_public(as_dict=True)))
+            ),
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+            interact=InteractionRequest(start=[StartInteractionMethod.REDIRECT]),
+        )
+
+        payload = req.model_dump_json(exclude_unset=True).encode()
+        response = self.client.post(
+            "/transaction",
+            content=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Detached-JWS": self._detached_jws(payload, jws_header, self.client_jwk),
+            },
+        )
+        assert response.status_code == 200, response.text
+
+        def poll(
+            continue_response: dict[str, Any], key: jwk.JWK, ath_token: str | None = None, age: timedelta = timedelta()
+        ) -> httpx.Response:
+            token = continue_response["access_token"]["value"]
+            poll_header = {
+                **jws_header,
+                "uri": continue_response["uri"],
+                "created": int((utc_now() - age).timestamp()),
+                "ath": base64.urlsafe_b64encode(hash_with(SHA256(), (ath_token or token).encode()))
+                .decode("ascii")
+                .rstrip("="),
+            }
+            # no content, the detached JWS is over an empty payload
+            return self.client.post(
+                continue_response["uri"],
+                headers={"Detached-JWS": self._detached_jws(b"", poll_header, key), "Authorization": f"GNAP {token}"},
+            )
+
+        self._assert_empty_body_polling(response.json(), poll)
+
+    def test_jws_proof_with_wrong_or_missing_typ_is_rejected(self: Self) -> None:
+        # typ is what separates an attached from a detached JWS proof
+        self.config["auth_flows"] = json.dumps(["InteractionFlow"])
+        self._update_app_config(config=self.config)
+
+        def grant(method: ProofMethod, typ: str | None) -> httpx.Response:
+            header = {
+                "alg": SupportedAlgorithms.ES256.value,
+                "kid": self.client_jwk.key_id,
+                "htm": SupportedHTTPMethods.POST.value,
+                "uri": "http://testserver/transaction",
+                "created": int(utc_now().timestamp()),
+            }
+            if typ is not None:
+                header["typ"] = typ
+            req = GrantRequest(
+                client=Client(
+                    key=Key(proof=Proof(method=method), jwk=ECJWK(**self.client_jwk.export_public(as_dict=True)))
+                ),
+                access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+                interact=InteractionRequest(start=[StartInteractionMethod.REDIRECT]),
+            )
+            payload = req.model_dump_json(exclude_unset=True).encode()
+            _jws = jws.JWS(payload=payload)
+            _jws.add_signature(key=self.client_jwk, protected=json.dumps(header))
+            compact = _jws.serialize(compact=True)
+            if method is ProofMethod.JWS:
+                return self.client.post(
+                    "/transaction", content=compact, headers={"Content-Type": "application/jose+json"}
+                )
+            protected, _, signature = compact.split(".")
+            detached = f"{protected}.{base64url_encode(hash_with(SHA256(), payload))}.{signature}"
+            return self.client.post(
+                "/transaction", content=payload, headers={"Content-Type": "application/json", "Detached-JWS": detached}
+            )
+
+        cases = [
+            (ProofMethod.JWS, SupportedJWSType.JWS, SupportedJWSType.JWSD),
+            (ProofMethod.JWSD, SupportedJWSType.JWSD, SupportedJWSType.JWS),
+        ]
+        for method, right_typ, other_typ in cases:
+            # everything but typ is the same in the accepted request
+            response = grant(method, right_typ)
+            assert response.status_code == 200, response.text
+            for typ in (other_typ, None):
+                with self.subTest(method=method, typ=typ):
+                    response = grant(method, typ)
+                    assert response.status_code == 400, response.text
+                    assert response.json()["error"]["code"] == "invalid_client"
+
+    def test_delete_continue_with_wrong_token_is_denied(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        other_transaction_id, other_grant_response = self._start_stale_write_transaction()
+        continue_uri = grant_response["continue"]["uri"]
+        token = grant_response["continue"]["access_token"]["value"]
+        other_token = other_grant_response["continue"]["access_token"]["value"]
+        before = self._get_transaction_doc(transaction_id)
+        other_before = self._get_transaction_doc(other_transaction_id)
+
+        # an unknown token, and the valid token of another transaction
+        for wrong_token in ["wrong", other_token]:
+            with self.subTest(token=wrong_token):
+                response = self.client.delete(continue_uri, headers={"Authorization": f"GNAP {wrong_token}"})
+                assert response.status_code == 401, response.text
+                assert response.json()["error"] == {"code": "invalid_continuation", "description": "permission denied"}
+                assert self._get_transaction_doc(transaction_id) == before
+                assert self._get_transaction_doc(other_transaction_id) == other_before
+        assert self.transaction_states.count_documents({}) == 2
+
+        # the right token still revokes the grant, and only that one
+        response = self.client.delete(continue_uri, headers={"Authorization": f"GNAP {token}"})
+        assert response.status_code == 204, response.text
+        assert self.transaction_states.find_one({"transaction_id": transaction_id}) is None
+        assert self.transaction_states.count_documents({}) == 1
+        assert self._get_transaction_doc(other_transaction_id) == other_before
+
+    def test_delete_continue_with_rotated_token_is_denied(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_uri = grant_response["continue"]["uri"]
+        old_token = grant_response["continue"]["access_token"]["value"]
+        response = self.client.post(continue_uri, headers={"Authorization": f"GNAP {old_token}"})
+        assert response.status_code == 200, response.text
+
+        response = self.client.delete(continue_uri, headers={"Authorization": f"GNAP {old_token}"})
+        assert response.status_code == 401, response.text
+        assert response.json()["error"]["code"] == "invalid_continuation"
+        assert self._get_transaction_doc(transaction_id)
+
+    def test_delete_continue_without_reference_with_unknown_token_is_not_found(self: Self) -> None:
+        self._start_stale_write_transaction()
+        # without a reference in the uri the transaction is looked up by the token
+        response = self.client.delete("/continue", headers={"Authorization": "GNAP wrong"})
+        assert response.status_code == 404, response.text
+        assert response.json()["error"]["code"] == "invalid_continuation"
+        assert self.transaction_states.count_documents({}) == 1
+
+    def test_delete_continue_requires_gnap_authorization(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_uri = grant_response["continue"]["uri"]
+        token = grant_response["continue"]["access_token"]["value"]
+        cases: list[dict[str, str]] = [
+            {"Authorization": f"Bearer {token}"},
+            {"Authorization": f"GNAPx {token}"},
+            {"Authorization": "GNAP "},
+            {"Authorization": "GNAP"},
+            {},
+        ]
+        for headers in cases:
+            with self.subTest(headers=headers):
+                response = self.client.delete(continue_uri, headers=headers)
+                assert response.status_code == 401, response.text
+                assert response.json()["error"] == {
+                    "code": "invalid_continuation",
+                    "description": "missing continuation access token",
+                }
+                assert self._get_transaction_doc(transaction_id)
+
+    def test_delete_continue_jws_with_wrong_key_is_denied(self: Self) -> None:
+        continue_response, jws_header, client_header = self._jws_interaction_grant()
+        before = self.transaction_states.find_one({})
+        # same kid as the registered key, only the signature differs
+        other_key = jwk.JWK.generate(kid=self.client_jwk.key_id, kty="EC", crv="P-256")
+
+        response = self._jws_continue_delete(continue_response, jws_header, client_header, htm="DELETE", key=other_key)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_client"
+        assert self.transaction_states.find_one({}) == before
+
+        response = self._jws_continue_delete(continue_response, jws_header, client_header, htm="DELETE")
+        assert response.status_code == 204, response.text
+        assert self.transaction_states.count_documents({}) == 0
+
+    def test_delete_continue_jwsd_with_wrong_key_is_denied(self: Self) -> None:
+        self.config["auth_flows"] = json.dumps(["InteractionFlow"])
+        self._update_app_config(config=self.config)
+        jws_header = {
+            "typ": SupportedJWSType.JWSD,
+            "alg": SupportedAlgorithms.ES256.value,
+            "kid": self.client_jwk.key_id,
+            "htm": SupportedHTTPMethods.POST.value,
+            "uri": "http://testserver/transaction",
+            "created": int(utc_now().timestamp()),
+        }
+        req = GrantRequest(
+            client=Client(
+                key=Key(proof=Proof(method=ProofMethod.JWSD), jwk=ECJWK(**self.client_jwk.export_public(as_dict=True)))
+            ),
+            access_token=[AccessTokenRequest(flags=[AccessTokenFlags.BEARER])],
+            interact=InteractionRequest(start=[StartInteractionMethod.REDIRECT]),
+        )
+        payload = req.model_dump_json(exclude_unset=True).encode()
+        response = self.client.post(
+            "/transaction",
+            content=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Detached-JWS": self._detached_jws(payload, jws_header, self.client_jwk),
+            },
+        )
+        assert response.status_code == 200, response.text
+        continue_response = response.json()["continue"]
+        token = continue_response["access_token"]["value"]
+        before = self.transaction_states.find_one({})
+
+        def delete(key: jwk.JWK) -> httpx.Response:
+            header = {
+                **jws_header,
+                "htm": SupportedHTTPMethods.DELETE.value,
+                "uri": continue_response["uri"],
+                "created": int(utc_now().timestamp()),
+                "ath": base64.urlsafe_b64encode(hash_with(SHA256(), token.encode())).decode("ascii").rstrip("="),
+            }
+            # no content, the detached JWS is over an empty payload
+            return self.client.delete(
+                continue_response["uri"],
+                headers={"Detached-JWS": self._detached_jws(b"", header, key), "Authorization": f"GNAP {token}"},
+            )
+
+        # same kid as the registered key, only the signature differs
+        response = delete(jwk.JWK.generate(kid=self.client_jwk.key_id, kty="EC", crv="P-256"))
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_client"
+        assert self.transaction_states.find_one({}) == before
+
+        response = delete(self.client_jwk)
+        assert response.status_code == 204, response.text
+        assert self.transaction_states.count_documents({}) == 0
+
+    def test_continue_when_flow_is_no_longer_loaded(self: Self) -> None:
+        continue_response, _, _ = self._jws_interaction_grant()
+        before = self.transaction_states.find_one({})
+        # the flow that handled the grant request is removed from the configuration
+        self.config["auth_flows"] = json.dumps(["TestFlow"])
+        self._update_app_config(config=self.config)
+
+        headers = {"Authorization": f"GNAP {continue_response['access_token']['value']}"}
+        for method in ["POST", "DELETE"]:
+            with self.subTest(method=method):
+                response = self.client.request(method, continue_response["uri"], headers=headers)
+                assert response.status_code == 400, response.text
+                assert response.json()["error"] == {
+                    "code": "invalid_request",
+                    "description": "requested flow not loaded",
+                }
+                assert self.transaction_states.find_one({}) == before
+
+    def test_delete_continue_when_database_disappears(self: Self) -> None:
+        transaction_id, grant_response = self._start_stale_write_transaction()
+        continue_response = grant_response["continue"]
+        before = self._get_transaction_doc(transaction_id)
+        calls = 0
+
+        async def database_gone_after_load() -> TransactionStateDB | None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return await get_transaction_state_db()
+            return None
+
+        with patch("auth_server.routers.root.get_transaction_state_db", database_gone_after_load):
+            response = self.client.delete(
+                continue_response["uri"],
+                headers={"Authorization": f"GNAP {continue_response['access_token']['value']}"},
+            )
+        assert response.status_code == 500, response.text
+        assert response.json()["error"] == {"code": "request_denied", "description": "could not complete the request"}
+        assert calls == 2
+        assert self._get_transaction_doc(transaction_id) == before
+
+    def test_no_token_management_without_database(self: Self) -> None:
+        del self.config["mongo_uri"]
+        self._update_app_config(config=self.config)
+
+        response = self.client.post(
+            "/transaction", json={"access_token": {"flags": ["bearer"]}, "client": {"key": {"proof": "test"}}}
+        )
+        assert response.status_code == 200, response.text
+        # a token is issued, but it can not be managed as the transaction is not saved
+        access_token = response.json()["access_token"]
+        assert self._get_access_token_claims(access_token=access_token, client=self.client)["auth_source"] == "test"
+        assert "manage" not in access_token
+
+        headers = {"Authorization": "GNAP token"}
+        for method, uri, description in [
+            ("DELETE", "/token/reference", "token management not supported"),
+            ("DELETE", "/continue/reference", "continuation not supported"),
+            ("POST", "/continue/reference", "continuation not supported"),
+        ]:
+            with self.subTest(method=method, uri=uri):
+                response = self.client.request(method, uri, headers=headers)
+                assert response.status_code == 400, response.text
+                assert response.json()["error"] == {"code": "invalid_request", "description": description}
 
     def test_transaction_jws_continue_revoke_htm_mismatch(self: Self) -> None:
         continue_response, jws_header, client_header = self._jws_interaction_grant()
